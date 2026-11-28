@@ -6,6 +6,7 @@ local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local UserInputService = game:GetService("UserInputService")
 local Camera = workspace.CurrentCamera
+workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function() Camera = workspace.CurrentCamera end)
 local LocalPlayer = Players.LocalPlayer
 local HttpService = game:GetService("HttpService")
 local Lighting = game:GetService("Lighting")
@@ -125,6 +126,7 @@ do
         Violet = Color3.fromRGB(139, 92, 246),
         Mid    = Color3.fromRGB(99, 111, 246),
         Bad    = Color3.fromRGB(240, 98, 130),
+        Good   = Color3.fromRGB(96, 199, 128),
     }
     local WHITE = Color3.new(1, 1, 1)
     local ACCENT = ColorSequence.new(T.Blue, T.Violet)
@@ -294,7 +296,8 @@ do
         round(toast, 10)
         local ts = stroke(toast, T.Line, 1, 0)
         local bar = new("Frame", {Size = UDim2.new(0, 3, 1, 0), BackgroundColor3 = WHITE, BorderSizePixel = 0, Parent = toast})
-        grad(bar, 90)
+        local barGrad = grad(bar, 90)
+        if o.Kind == "bad" then barGrad:Destroy() bar.BackgroundColor3 = T.Bad end
         local body = new("Frame", {
             Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y, BackgroundTransparency = 1, Parent = toast,
         })
@@ -582,6 +585,19 @@ do
                 })
                 padding(l, 2, 6, 2, 6)
                 return {Set = function(_, t) l.Text = tostring(t) end}
+            end
+
+            function Tab:CreateStat(name, value)
+                local r = row(38)
+                text(r, {Position = UDim2.new(0, 2, 0, 0), Size = UDim2.new(0.45, 0, 1, -1), TextSize = 13, TextColor3 = T.Sub, Text = tostring(name)})
+                local v = text(r, {
+                    Position = UDim2.new(0.45, 0, 0, 0), Size = UDim2.new(0.55, -2, 1, -1), TextSize = 13,
+                    TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd, Text = tostring(value or ""),
+                })
+                return {Set = function(_, t, kind)
+                    v.Text = tostring(t)
+                    v.TextColor3 = (kind == "bad" and T.Bad) or (kind == "good" and T.Good) or T.Text
+                end}
             end
 
             function Tab:CreateParagraph(o)
@@ -1644,29 +1660,53 @@ local function loadMainScript()
 
     local AIM_RANGE = 250                                                   -- jarak maksimal (stud)
     local AIM_PARTS = {"Head", "UpperTorso", "Torso", "HumanoidRootPart"}   -- urutan prioritas bagian yang dibidik
+    local AIM_GRACE = 0.3                                                   -- detik: target tetap dikunci walau sekejap ketutup
     local AIM_BIND  = "PutzzAimbot"
-    local aimbotEnabled   = false
-    local aimbotTarget    = nil
+    local aimbotEnabled  = false
+    local aimbotTarget   = nil
+    local aimbotLastPart = nil
+    local aimbotLastSeen = 0
 
     local aimRayParams = RaycastParams.new()
     aimRayParams.FilterType = Enum.RaycastFilterType.Exclude
     aimRayParams.IgnoreWater = true
 
-    -- bagian tubuh musuh yang kelihatan di layar (dalam jarak, hidup, bukan tim, ga ketutup tembok)
-    local function getVisibleAimPart(p, camPos, myPos)
+    -- garis pandang bebas? viewmodel kamera, pemain lain, efek/peluru, dan part tembus ga dianggap tembok
+    local function lineClear(cam, from, to, targetChar)
+        local ignore = {LocalPlayer.Character, targetChar, cam}
+        local dir = to - from
+        for _ = 1, 6 do
+            aimRayParams.FilterDescendantsInstances = ignore
+            local hit = workspace:Raycast(from, dir, aimRayParams)
+            if not hit then return true end
+            local inst = hit.Instance
+            local model = inst:FindFirstAncestorOfClass("Model")
+            if model and model:FindFirstChildOfClass("Humanoid") then
+                table.insert(ignore, model)
+            else
+                local ok, passable = pcall(function() return (not inst.CanCollide) or inst.Transparency >= 0.8 end)
+                if ok and passable then
+                    table.insert(ignore, inst)
+                else
+                    return false
+                end
+            end
+        end
+        return false
+    end
+
+    -- bagian tubuh musuh yang kelihatan di layar (dalam jarak, hidup, bukan tim)
+    local function getVisibleAimPart(p, cam, camPos, myPos)
         if not p or p == LocalPlayer or isTeammate(p) then return nil end
         local char = p.Character
         local hum  = char and char:FindFirstChildOfClass("Humanoid")
         if not hum or hum.Health <= 0 then return nil end
-        aimRayParams.FilterDescendantsInstances = {LocalPlayer.Character, char}
         for _, name in ipairs(AIM_PARTS) do
             local part = char:FindFirstChild(name)
             if part and (part.Position - myPos).Magnitude <= AIM_RANGE then
-                local _, onScreen = Camera:WorldToViewportPoint(part.Position)
-                if onScreen then
-                    if not workspace:Raycast(camPos, part.Position - camPos, aimRayParams) then
-                        return part
-                    end
+                local _, onScreen = cam:WorldToViewportPoint(part.Position)
+                if onScreen and lineClear(cam, camPos, part.Position, char) then
+                    return part
                 end
             end
         end
@@ -1674,14 +1714,14 @@ local function loadMainScript()
     end
 
     -- pilih musuh terlihat yang paling dekat ke crosshair (tengah layar)
-    local function pickAimTarget(camPos, myPos)
-        local vp = Camera.ViewportSize
+    local function pickAimTarget(cam, camPos, myPos)
+        local vp = cam.ViewportSize
         local center = Vector2.new(vp.X / 2, vp.Y / 2)
         local bestPart, bestPlayer, bestScore = nil, nil, math.huge
         for _, p in ipairs(Players:GetPlayers()) do
-            local part = getVisibleAimPart(p, camPos, myPos)
+            local part = getVisibleAimPart(p, cam, camPos, myPos)
             if part then
-                local sp = Camera:WorldToViewportPoint(part.Position)
+                local sp = cam:WorldToViewportPoint(part.Position)
                 local score = (Vector2.new(sp.X, sp.Y) - center).Magnitude
                 if score < bestScore then
                     bestScore, bestPart, bestPlayer = score, part, p
@@ -1692,19 +1732,31 @@ local function loadMainScript()
     end
 
     local function aimbotStep()
+        local cam    = workspace.CurrentCamera   -- selalu ambil kamera terbaru (game bisa ganti kamera)
         local char   = LocalPlayer.Character
         local myRoot = char and char:FindFirstChild("HumanoidRootPart")
-        if not myRoot then return end
-        local camPos = Camera.CFrame.Position
+        if not (cam and myRoot) then return end
+        local camPos = cam.CFrame.Position
         local myPos  = myRoot.Position
+        local now    = os.clock()
 
-        -- target lama dipertahankan selama masih kelihatan; kalau hilang/mati langsung pindah ke musuh lain
-        local part = aimbotTarget and getVisibleAimPart(aimbotTarget, camPos, myPos)
+        local part = aimbotTarget and getVisibleAimPart(aimbotTarget, cam, camPos, myPos)
+        if part then
+            aimbotLastPart, aimbotLastSeen = part, now
+        elseif aimbotTarget and aimbotLastPart and now - aimbotLastSeen < AIM_GRACE then
+            -- sekejap ketutup (debu, voxel, efek): tetap ikut target, jangan dilepas
+            local tChar = aimbotTarget.Character
+            local h = tChar and tChar:FindFirstChildOfClass("Humanoid")
+            if h and h.Health > 0 and aimbotLastPart:IsDescendantOf(tChar) then
+                part = aimbotLastPart
+            end
+        end
         if not part then
-            part, aimbotTarget = pickAimTarget(camPos, myPos)
+            part, aimbotTarget = pickAimTarget(cam, camPos, myPos)
+            if part then aimbotLastPart, aimbotLastSeen = part, now end
         end
         if part then
-            Camera.CFrame = CFrame.new(camPos, part.Position)   -- snap instan, tanpa smoothing
+            cam.CFrame = CFrame.new(camPos, part.Position)   -- snap instan, tanpa smoothing
         end
     end
 
@@ -1714,10 +1766,11 @@ local function loadMainScript()
         Flag = "AimlockToggle",
         Callback = function(state)
             aimbotEnabled = state
-            aimbotTarget = nil
+            aimbotTarget, aimbotLastPart = nil, nil
             pcall(function() RunService:UnbindFromRenderStep(AIM_BIND) end)
             if state then
-                RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Camera.Value + 1, function()
+                -- priority paling akhir: jalan setelah semua script kamera game, jadi ga ditimpa
+                RunService:BindToRenderStep(AIM_BIND, Enum.RenderPriority.Last.Value, function()
                     local ok, err = pcall(aimbotStep)
                     if not ok then warn("[Aimbot] " .. tostring(err)) end
                 end)
