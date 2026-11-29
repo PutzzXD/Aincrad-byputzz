@@ -88,11 +88,6 @@ local spinSpeed = 50
 local spinConnection = nil
 local spinDirection = 1
 
-local invisibleEnabled = false
-local invisibleConnection = nil
-local invisibleParts = {}
-local invisibleRootPart = nil
-local invisibleHumanoid = nil
 
 local skeletonColor = Color3.fromRGB(0, 255, 0)
 local boxColor = Color3.fromRGB(255, 255, 255)
@@ -1025,160 +1020,6 @@ local function toggleSpin(state)
     end
 end
 
-local invisibleHidden = false
-local invisibleOldCF = nil
-local invisibleOldOffset = nil
-
-local function restoreInvisiblePosition()
-    if invisibleHidden and invisibleRootPart and invisibleRootPart.Parent then
-        pcall(function()
-            invisibleRootPart.CFrame = invisibleOldCF
-            if invisibleHumanoid then invisibleHumanoid.CameraOffset = invisibleOldOffset end
-        end)
-    end
-    invisibleHidden = false
-end
-
-local function applyInvisible(state)
-    invisibleEnabled = state
-    if invisibleConnection then invisibleConnection:Disconnect() invisibleConnection = nil end
-    -- kembalikan posisi dulu kalau lagi "disembunyikan", biar karakter ga jatuh/mati
-    restoreInvisiblePosition()
-
-    local char = LocalPlayer.Character
-    if state and char then
-        invisibleParts = {}
-        invisibleRootPart = char:FindFirstChild("HumanoidRootPart")
-        invisibleHumanoid = char:FindFirstChildOfClass("Humanoid")
-        for _, v in pairs(char:GetDescendants()) do
-            if v:IsA("BasePart") and v.Transparency == 0 then
-                table.insert(invisibleParts, {part = v, origTrans = v.Transparency})
-                v.Transparency = 0.5
-            end
-        end
-        invisibleConnection = RunService.Heartbeat:Connect(function()
-            if not invisibleEnabled or invisibleHidden then return end
-            local root, hum = invisibleRootPart, invisibleHumanoid
-            if not (root and root.Parent and hum and hum.Parent and hum.Health > 0) then return end
-            invisibleHidden = true
-            invisibleOldCF = root.CFrame
-            invisibleOldOffset = hum.CameraOffset
-            local hideCF = invisibleOldCF * CFrame.new(0, -200000, 0)
-            pcall(function()
-                root.CFrame = hideCF
-                hum.CameraOffset = hideCF:ToObjectSpace(CFrame.new(invisibleOldCF.Position)).Position
-            end)
-            RunService.RenderStepped:Wait()
-            restoreInvisiblePosition()
-        end)
-    else
-        if char then
-            for _, data in pairs(invisibleParts) do
-                pcall(function()
-                    if data.part and data.part.Parent then
-                        data.part.Transparency = data.origTrans
-                    end
-                end)
-            end
-            for _, v in pairs(char:GetDescendants()) do
-                if v:IsA("BasePart") and v.Transparency == 0.5 then v.Transparency = 0 end
-            end
-        end
-        invisibleParts = {}
-        invisibleRootPart = nil
-        invisibleHumanoid = nil
-    end
-end
-
--- GUI invisible terpisah (muncul saat Invisible Mode dinyalakan)
-local invisibleGui, invisibleBtn, invisibleStroke = nil, nil, nil
-
-local function setInvisibleVisual()
-    if not invisibleBtn then return end
-    invisibleStroke.Color = invisibleEnabled and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 0, 0)
-    invisibleBtn.TextColor3 = invisibleEnabled and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
-end
-
-local function destroyInvisibleGui()
-    if invisibleGui then invisibleGui:Destroy() end
-    invisibleGui, invisibleBtn, invisibleStroke = nil, nil, nil
-end
-
-local function createInvisibleGui()
-    if invisibleGui then return end
-    local sg = Instance.new("ScreenGui")
-    sg.Name = "InvisibleGuiSystem"
-    sg.ResetOnSpawn = false
-    sg.DisplayOrder = 998
-    local okParent = pcall(function() sg.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
-    if not okParent or not sg.Parent then sg.Parent = LocalPlayer:WaitForChild("PlayerGui") end
-
-    local btn = Instance.new("TextButton", sg)
-    btn.Size = UDim2.new(0, 130, 0, 45)
-    btn.Position = UDim2.new(0.5, -65, 0.1, 0)
-    btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
-    btn.Text = "Invisible"
-    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
-    btn.Font = Enum.Font.GothamBold
-    btn.TextSize = 14
-    btn.AutoButtonColor = false
-    btn.Active = true
-    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
-    local stroke = Instance.new("UIStroke", btn)
-    stroke.Color = Color3.fromRGB(255, 0, 0)
-    stroke.Thickness = 2
-
-    invisibleGui, invisibleBtn, invisibleStroke = sg, btn, stroke
-
-    local dragging, dragInput, dragStart, startPos, moved = false, nil, nil, nil, false
-    btn.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging, moved = true, false
-            dragStart, startPos = input.Position, btn.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
-            end)
-        end
-    end)
-    btn.InputChanged:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            dragInput = input
-        end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if input == dragInput and dragging and sg.Parent then
-            local d = input.Position - dragStart
-            if d.Magnitude > 6 then moved = true end
-            btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
-    btn.MouseButton1Click:Connect(function()
-        if moved then return end
-        applyInvisible(not invisibleEnabled)
-        setInvisibleVisual()
-    end)
-    setInvisibleVisual()
-end
-
--- dipanggil dari toggle "Invisible Mode" di hub
-local function toggleInvisible(state)
-    applyInvisible(state)
-    if state then
-        createInvisibleGui()
-        setInvisibleVisual()
-    else
-        destroyInvisibleGui()
-    end
-end
-
--- aktifkan ulang invisible otomatis setelah respawn
-LocalPlayer.CharacterAdded:Connect(function()
-    if invisibleEnabled then
-        task.wait(1)
-        if invisibleEnabled then applyInvisible(true) end
-    end
-end)
-
 -- HOLOGRAM CHAMS
 local function applyChams(player)
     if player == LocalPlayer then return end
@@ -1736,15 +1577,6 @@ local function loadMainScript()
         end,
     })
 
-    TabMain:CreateToggle({
-        Name = "Invisible Mode",
-        CurrentValue = false,
-        Flag = "Invisible",
-        Callback = function(state)
-            toggleInvisible(state)
-        end,
-    })
-
     -- ================== AIMBOT (SNAP INSTAN, JARAK MAKS 250 STUD) ==================
     TabMain:CreateDivider()
 
@@ -1984,7 +1816,6 @@ local function loadMainScript()
             end
             local pos = tRoot.Position - tRoot.CFrame.LookVector * 4 + Vector3.new(0, 2, 0)
             local goal = CFrame.new(pos, tRoot.Position)
-            if invisibleHidden then invisibleOldCF = goal end
             myRoot.AssemblyLinearVelocity = Vector3.zero
             myRoot.CFrame = goal
         end,
@@ -2022,7 +1853,6 @@ local function loadMainScript()
 
         local function moveBehind(myRoot, tRoot, offset)
             local goal = CFrame.new((tRoot.CFrame * CFrame.new(0, 0, offset)).Position, tRoot.Position)
-            if invisibleHidden then invisibleOldCF = goal end
             myRoot.AssemblyLinearVelocity = Vector3.zero
             myRoot.CFrame = goal
         end
@@ -2119,7 +1949,6 @@ local function loadMainScript()
                     lastVoidTp = os.clock()
                     root.AssemblyLinearVelocity = Vector3.zero
                     root.AssemblyAngularVelocity = Vector3.zero
-                    if invisibleHidden then invisibleOldCF = lastSafeCF end
                     root.CFrame = lastSafeCF
                 end
             end)
