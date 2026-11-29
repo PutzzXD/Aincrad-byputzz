@@ -990,6 +990,13 @@ local function isTeammate(p)
     return p.Team == myTeam
 end
 
+-- Warna tim: lawan = MERAH, teman satu tim = BIRU
+local ENEMY_COLOR = Color3.fromRGB(255, 0, 0)
+local TEAM_COLOR  = Color3.fromRGB(0, 120, 255)
+local function getTeamColor(p)
+    return isTeammate(p) and TEAM_COLOR or ENEMY_COLOR
+end
+
 -- ================== ENGINE ACTIONS ==================
 local function startNoclip()
     if noclipConnection then noclipConnection:Disconnect() end
@@ -1056,8 +1063,7 @@ local function toggleInvisible(state)
             invisibleHidden = true
             invisibleOldCF = root.CFrame
             invisibleOldOffset = hum.CameraOffset
-            -- sembunyi ke atas (bukan ke bawah) supaya ga kena batas void / FallenPartsDestroyHeight
-            local hideCF = invisibleOldCF * CFrame.new(0, 30000, 0)
+            local hideCF = invisibleOldCF * CFrame.new(0, -200000, 0)
             pcall(function()
                 root.CFrame = hideCF
                 hum.CameraOffset = hideCF:ToObjectSpace(CFrame.new(invisibleOldCF.Position)).Position
@@ -1095,7 +1101,6 @@ end)
 -- HOLOGRAM CHAMS
 local function applyChams(player)
     if player == LocalPlayer then return end
-    if isTeammate(player) then return end
     local char = player.Character
     if not char then return end
 
@@ -1105,9 +1110,9 @@ local function applyChams(player)
 
         local hl = Instance.new("Highlight")
         hl.Name = "ChamsHighlight"
-        hl.FillColor = chamsColor
+        hl.FillColor = getTeamColor(player)
         hl.FillTransparency = chamsTransparency
-        hl.OutlineColor = Color3.fromRGB(255, 255, 255)
+        hl.OutlineColor = getTeamColor(player)
         hl.OutlineTransparency = 0
         hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
         hl.Adornee = char
@@ -1162,10 +1167,12 @@ task.spawn(function()
         if chamsEnabled then
             for _, p in ipairs(Players:GetPlayers()) do
                 if p ~= LocalPlayer then
-                    if isTeammate(p) then
-                        if chamsParts[p] then removeChams(p) end
-                    elseif p.Character and not (chamsParts[p] and chamsParts[p].Parent == p.Character) then
+                    if p.Character and not (chamsParts[p] and chamsParts[p].Parent == p.Character) then
                         applyChams(p)
+                    elseif chamsParts[p] then
+                        local c = getTeamColor(p)
+                        chamsParts[p].FillColor = c
+                        chamsParts[p].OutlineColor = c
                     end
                 end
             end
@@ -1412,7 +1419,12 @@ RunService.RenderStepped:Connect(function()
 
     for player, esp in pairs(ESPTable) do
         local box, name, distText, line, hBg, hFg = unpack(esp)
-        if isTeammate(player) then
+        -- pemain keluar / mati / karakter hilang -> semua ESP langsung disembunyikan
+        local pChar = player.Parent and player.Character
+        local pHum  = pChar and pChar:FindFirstChildOfClass("Humanoid")
+        local alive = pChar and pChar:FindFirstChild("HumanoidRootPart") and pChar:FindFirstChild("Head")
+                      and pHum and pHum.Health > 0
+        if not alive then
             box.Visible = false; name.Visible = false; distText.Visible = false
             line.Visible = false; hBg.Visible = false; hFg.Visible = false
             continue
@@ -1446,7 +1458,7 @@ RunService.RenderStepped:Connect(function()
                 if espEnabled then
                     box.Size     = Vector2.new(width, height)
                     box.Position = Vector2.new(boxX, boxTopY)
-                    box.Color    = boxColor
+                    box.Color    = getTeamColor(player)
                     box.Visible  = true
 
                     distText.Text     = math.floor(distance).."m"
@@ -1492,7 +1504,7 @@ RunService.RenderStepped:Connect(function()
                 local lineToY = math.clamp(top2.Y, 2, vp.Y - 2)
                 line.From    = Vector2.new(vp.X / 2, 0)
                 line.To      = Vector2.new(lineToX, lineToY)
-                line.Color   = lineColor
+                line.Color   = getTeamColor(player)
                 line.Visible = true
             else
                 line.Visible = false
@@ -1502,12 +1514,9 @@ RunService.RenderStepped:Connect(function()
 
     if skeletonEnabled then
         for player, lines in pairs(SkeletonESP) do
-            if isTeammate(player) then
-                for _, ld in pairs(lines) do ld[1].Visible = false end
-                continue
-            end
-            local char = player.Character
-            if char and char:FindFirstChild("HumanoidRootPart") and myPos then
+            local char = player.Parent and player.Character
+            local sHum = char and char:FindFirstChildOfClass("Humanoid")
+            if char and char:FindFirstChild("HumanoidRootPart") and myPos and sHum and sHum.Health > 0 then
                 for _, lData in pairs(lines) do
                     local l, p1, p2 = lData[1], char:FindFirstChild(lData[2]), char:FindFirstChild(lData[3])
                     if p1 and p2 then
@@ -1516,7 +1525,7 @@ RunService.RenderStepped:Connect(function()
                         if vis1 and vis2 then
                             l.From = Vector2.new(pos1.X, pos1.Y)
                             l.To = Vector2.new(pos2.X, pos2.Y)
-                            l.Color = Color3.fromRGB(255, 255, 255)
+                            l.Color = getTeamColor(player)
                             l.Visible = true
                         else l.Visible = false end
                     else l.Visible = false end
@@ -1899,6 +1908,100 @@ local function loadMainScript()
             myRoot.CFrame = goal
         end,
     })
+
+    do
+        local tpRange, tpTarget, lockOffset = 100, "Musuh", 4
+        local lockOn, lockPlayer = false, nil
+
+        local function getAliveRoot(p)
+            local char = p.Parent and p.Character
+            local hum = char and char:FindFirstChildOfClass("Humanoid")
+            local hrp = char and char:FindFirstChild("HumanoidRootPart")
+            if hrp and hum and hum.Health > 0 then return hrp end
+        end
+
+        local function pickRandomPlayer()
+            local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not myRoot then return nil end
+            local list = {}
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LocalPlayer then
+                    local mate = isTeammate(p)
+                    if tpTarget == "Semua" or (tpTarget == "Musuh" and not mate) or (tpTarget == "Tim" and mate) then
+                        local hrp = getAliveRoot(p)
+                        if hrp and (hrp.Position - myRoot.Position).Magnitude <= tpRange then
+                            table.insert(list, p)
+                        end
+                    end
+                end
+            end
+            if #list == 0 then return nil end
+            return list[math.random(1, #list)]
+        end
+
+        local function moveBehind(myRoot, tRoot, offset)
+            local goal = CFrame.new((tRoot.CFrame * CFrame.new(0, 0, offset)).Position, tRoot.Position)
+            if invisibleHidden then invisibleOldCF = goal end
+            myRoot.AssemblyLinearVelocity = Vector3.zero
+            myRoot.CFrame = goal
+        end
+
+        TabMisc:CreateDropdown({
+            Name = "Target",
+            Options = {"Musuh", "Tim", "Semua"},
+            Callback = function(v) tpTarget = v end,
+        })
+
+        TabMisc:CreateSlider({
+            Name = "Jarak maksimal",
+            Range = {20, 500},
+            Increment = 10,
+            CurrentValue = 100,
+            Callback = function(v) tpRange = v end,
+        })
+
+        TabMisc:CreateButton({
+            Name = "Teleport acak",
+            Callback = function()
+                local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                local target = pickRandomPlayer()
+                local tRoot = target and getAliveRoot(target)
+                if not (myRoot and tRoot) then
+                    UI:Notify({Title = "Teleport", Content = "Tidak ada player.", Duration = 2})
+                    return
+                end
+                moveBehind(myRoot, tRoot, 4)
+            end,
+        })
+
+        TabMisc:CreateSlider({
+            Name = "Jarak nempel",
+            Range = {2, 15},
+            Increment = 1,
+            CurrentValue = 4,
+            Callback = function(v) lockOffset = v end,
+        })
+
+        TabMisc:CreateToggle({
+            Name = "Lock player",
+            CurrentValue = false,
+            Callback = function(v)
+                lockOn = v
+                lockPlayer = v and pickRandomPlayer() or nil
+            end,
+        })
+
+        RunService.Heartbeat:Connect(function()
+            if not lockOn then return end
+            local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not myRoot then return end
+            if not (lockPlayer and getAliveRoot(lockPlayer)) then
+                lockPlayer = pickRandomPlayer()
+            end
+            local tRoot = lockPlayer and getAliveRoot(lockPlayer)
+            if tRoot then moveBehind(myRoot, tRoot, lockOffset) end
+        end)
+    end
 
     TabMisc:CreateDivider()
     TabMisc:CreateSection("Anti Void")
