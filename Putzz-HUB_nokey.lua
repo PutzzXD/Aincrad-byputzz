@@ -1039,7 +1039,7 @@ local function restoreInvisiblePosition()
     invisibleHidden = false
 end
 
-local function toggleInvisible(state)
+local function applyInvisible(state)
     invisibleEnabled = state
     if invisibleConnection then invisibleConnection:Disconnect() invisibleConnection = nil end
     -- kembalikan posisi dulu kalau lagi "disembunyikan", biar karakter ga jatuh/mati
@@ -1090,11 +1090,92 @@ local function toggleInvisible(state)
     end
 end
 
+-- GUI invisible terpisah (muncul saat Invisible Mode dinyalakan)
+local invisibleGui, invisibleBtn, invisibleStroke = nil, nil, nil
+
+local function setInvisibleVisual()
+    if not invisibleBtn then return end
+    invisibleStroke.Color = invisibleEnabled and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 0, 0)
+    invisibleBtn.TextColor3 = invisibleEnabled and Color3.fromRGB(0, 255, 0) or Color3.fromRGB(255, 255, 255)
+end
+
+local function destroyInvisibleGui()
+    if invisibleGui then invisibleGui:Destroy() end
+    invisibleGui, invisibleBtn, invisibleStroke = nil, nil, nil
+end
+
+local function createInvisibleGui()
+    if invisibleGui then return end
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "InvisibleGuiSystem"
+    sg.ResetOnSpawn = false
+    sg.DisplayOrder = 998
+    local okParent = pcall(function() sg.Parent = (gethui and gethui()) or game:GetService("CoreGui") end)
+    if not okParent or not sg.Parent then sg.Parent = LocalPlayer:WaitForChild("PlayerGui") end
+
+    local btn = Instance.new("TextButton", sg)
+    btn.Size = UDim2.new(0, 130, 0, 45)
+    btn.Position = UDim2.new(0.5, -65, 0.1, 0)
+    btn.BackgroundColor3 = Color3.fromRGB(20, 20, 20)
+    btn.Text = "Invisible"
+    btn.TextColor3 = Color3.fromRGB(255, 255, 255)
+    btn.Font = Enum.Font.GothamBold
+    btn.TextSize = 14
+    btn.AutoButtonColor = false
+    btn.Active = true
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    local stroke = Instance.new("UIStroke", btn)
+    stroke.Color = Color3.fromRGB(255, 0, 0)
+    stroke.Thickness = 2
+
+    invisibleGui, invisibleBtn, invisibleStroke = sg, btn, stroke
+
+    local dragging, dragInput, dragStart, startPos, moved = false, nil, nil, nil, false
+    btn.InputBegan:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            dragging, moved = true, false
+            dragStart, startPos = input.Position, btn.Position
+            input.Changed:Connect(function()
+                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    btn.InputChanged:Connect(function(input)
+        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+            dragInput = input
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(input)
+        if input == dragInput and dragging and sg.Parent then
+            local d = input.Position - dragStart
+            if d.Magnitude > 6 then moved = true end
+            btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+    btn.MouseButton1Click:Connect(function()
+        if moved then return end
+        applyInvisible(not invisibleEnabled)
+        setInvisibleVisual()
+    end)
+    setInvisibleVisual()
+end
+
+-- dipanggil dari toggle "Invisible Mode" di hub
+local function toggleInvisible(state)
+    applyInvisible(state)
+    if state then
+        createInvisibleGui()
+        setInvisibleVisual()
+    else
+        destroyInvisibleGui()
+    end
+end
+
 -- aktifkan ulang invisible otomatis setelah respawn
 LocalPlayer.CharacterAdded:Connect(function()
     if invisibleEnabled then
         task.wait(1)
-        if invisibleEnabled then toggleInvisible(true) end
+        if invisibleEnabled then applyInvisible(true) end
     end
 end)
 
@@ -1468,8 +1549,8 @@ RunService.RenderStepped:Connect(function()
 
                     if espNameEnabled then
                         name.Position = Vector2.new(screenX, boxTopY - 18)
-                        name.Text     = "Putzzdev Xit"
-                        name.Color    = rainbowColor
+                        name.Text     = player.Name
+                        name.Color    = Color3.fromRGB(255, 255, 255)
                         name.Visible  = true
                     else
                         name.Visible = false
