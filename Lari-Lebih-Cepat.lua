@@ -881,7 +881,28 @@ end
 
 UI.ConfigPath = "PutzzdevXIT/LariLebihCepat.json"
 
--- ================== BUTTON ==================
+-- ================== STATUS PEMAIN ==================
+local function charAttr(name)
+    local char = LocalPlayer.Character
+    local v = char and char:GetAttribute(name)
+    if v == nil then v = LocalPlayer:GetAttribute(name) end
+    return v
+end
+local function amChaser() return charAttr("FTFRole") == "Chaser" end
+local function amFree()
+    local s = charAttr("FTFStatus")
+    return s == nil or s == "Free"
+end
+
+local function teleportTo(pos)
+    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return false end
+    root.AssemblyLinearVelocity = Vector3.zero
+    root.CFrame = CFrame.new(pos + Vector3.new(0, 3.5, 0))
+    return true
+end
+
+-- ================== TAHAN TOMBOL INTERAKSI ==================
 local VIM = nil
 pcall(function() VIM = game:GetService("VirtualInputManager") end)
 local holdingKey = false
@@ -895,40 +916,178 @@ local function setHold(down)
     end
 end
 
--- button dikenali dari attribute FTFProgress (bukan dari nama), jadi ikut di map lain
-local buttonCache = {}
+-- ================== BUTTON ==================
+-- button = Attachment ber-attribute FTFObject="Button" (cadangan: Model ber-attribute FTFProgress)
+local buttonCache, lastScan = {}, 0
 local function scanButtons()
-    local list, n = {}, 0
+    lastScan = os.clock()
+    local atts, models, n = {}, {}, 0
     for _, inst in ipairs(workspace:GetDescendants()) do
-        if inst:IsA("Model") and inst:GetAttribute("FTFProgress") ~= nil then table.insert(list, inst) end
+        if inst:IsA("Attachment") and inst:GetAttribute("FTFObject") == "Button" then
+            table.insert(atts, inst)
+        elseif inst:IsA("Model") and inst:GetAttribute("FTFProgress") ~= nil then
+            table.insert(models, inst)
+        end
         n = n + 1
         if n % 2000 == 0 then task.wait() end
     end
-    buttonCache = list
+    buttonCache = (#atts > 0) and atts or models
 end
 
-local function nearestButton(fromPos, rescan)
+local function ensureButtons()
     local valid = {}
-    for _, m in ipairs(buttonCache) do if m.Parent then table.insert(valid, m) end end
+    for _, b in ipairs(buttonCache) do if b.Parent then table.insert(valid, b) end end
     buttonCache = valid
-    if rescan or #buttonCache == 0 then scanButtons() end
+    if #buttonCache == 0 and os.clock() - lastScan > 3 then scanButtons() end
+end
+
+local function btnPos(b)
+    if b:IsA("Attachment") then return b.WorldPosition end
+    return b:GetPivot().Position
+end
+
+local function btnAvailable(b)
+    if not b.Parent then return false end
+    if b:GetAttribute("FTFDone") == true then return false end
+    if b:GetAttribute("FTFActive") == false then return false end
+    local prog = b:GetAttribute("FTFProgress")
+    if type(prog) == "number" and prog >= 1 then return false end
+    return true
+end
+
+local function nearestButton(fromPos)
+    ensureButtons()
     local best, bestDist = nil, math.huge
-    for _, m in ipairs(buttonCache) do
-        if m:GetAttribute("FTFDone") ~= true and m:GetAttribute("FTFActive") ~= false then
-            local d = (m:GetPivot().Position - fromPos).Magnitude
-            if d < bestDist then best, bestDist = m, d end
+    for _, b in ipairs(buttonCache) do
+        if btnAvailable(b) then
+            local d = (btnPos(b) - fromPos).Magnitude
+            if d < bestDist then best, bestDist = b, d end
         end
     end
     return best
 end
 
-local function tpToButton(m)
-    local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-    if not root then return false end
-    root.AssemblyLinearVelocity = Vector3.zero
-    root.CFrame = CFrame.new(m:GetPivot().Position + Vector3.new(0, 3.5, 0))
-    return true
+-- button aktif yang paling jauh dari pemburu
+local function safestButton(chaserPos)
+    ensureButtons()
+    local best, bestDist = nil, -1
+    for _, b in ipairs(buttonCache) do
+        if btnAvailable(b) then
+            local d = (btnPos(b) - chaserPos).Magnitude
+            if d > bestDist then best, bestDist = b, d end
+        end
+    end
+    return best
 end
+
+-- ================== PEMBURU ==================
+local ESCAPE_RANGE = 10
+local escapeTarget = nil
+
+-- pemburu = karakter ber-attribute FTFRole = "Chaser"
+local function chaserRoots()
+    local roots, seen = {}, {}
+    local function check(model, viaPlayer)
+        if not model or seen[model] or model == LocalPlayer.Character then return end
+        seen[model] = true
+        if viaPlayer or model:GetAttribute("FTFRole") == "Chaser" then
+            local r = model:FindFirstChild("HumanoidRootPart")
+            if r then table.insert(roots, r) end
+        end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            check(p.Character, p:GetAttribute("FTFRole") == "Chaser")
+        end
+    end
+    for _, m in ipairs(workspace:GetChildren()) do
+        if m:IsA("Model") then check(m, false) end
+    end
+    return roots
+end
+
+-- ================== PINTU KELUAR ==================
+-- map Ramps: pintu geser (DoorLeft + DoorRight, attribute OpenOffset)
+-- map ParkourMap5: pintu tunggal (GateDoor)
+local doorBase, exitDoors = {}, {}
+
+local function doorPos(d)
+    if d:IsA("Model") then return d:GetPivot().Position end
+    return d.Position
+end
+
+local function regDoor(inst)
+    local isGate = inst.Name == "GateDoor" and inst:IsA("BasePart")
+    local isSlider = inst:IsA("Model") and (inst:GetAttribute("OpenOffset") ~= nil or inst.Name == "DoorLeft" or inst.Name == "DoorRight")
+    if not (isGate or isSlider) then return end
+    local exit = inst:FindFirstAncestor("Exit")
+    if not exit then return end
+    doorBase[inst] = doorPos(inst)
+    exitDoors[exit] = exitDoors[exit] or {}
+    exitDoors[exit][inst] = true
+end
+
+task.spawn(function()
+    local n = 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        regDoor(inst)
+        n = n + 1
+        if n % 2000 == 0 then task.wait() end
+    end
+end)
+workspace.DescendantAdded:Connect(regDoor)
+
+local function exitIsOpen(exit)
+    local doors = exitDoors[exit]
+    if not doors then return false end
+    local sliders, singles, total = {}, {}, 0
+    for d in pairs(doors) do
+        total = total + 1
+        if d.Parent then
+            if d:IsA("Model") then table.insert(sliders, d) else table.insert(singles, d) end
+        end
+    end
+    if total == 0 then return false end
+    -- semua pintu sudah hilang = terbuka
+    if #sliders + #singles == 0 then return true end
+
+    -- pintu geser: dua daun pintu saling menjauh (tertutup ~0 stud, terbuka ~12 stud)
+    local maxSep = 0
+    for i = 1, #sliders do
+        if (doorPos(sliders[i]) - doorBase[sliders[i]]).Magnitude > 2 then return true end
+        for j = i + 1, #sliders do
+            maxSep = math.max(maxSep, (doorPos(sliders[i]) - doorPos(sliders[j])).Magnitude)
+        end
+    end
+    if maxSep > 6 then return true end
+
+    -- pintu tunggal: tembus, transparan, atau bergeser
+    for _, g in ipairs(singles) do
+        if (not g.CanCollide) or g.Transparency >= 0.5 then return true end
+        if (g.Position - doorBase[g]).Magnitude > 2 then return true end
+    end
+    return false
+end
+
+local function findOpenExit(fromPos)
+    local best, bestDist = nil, math.huge
+    for exit in pairs(exitDoors) do
+        if exit.Parent and exit:IsDescendantOf(workspace) then
+            if exitIsOpen(exit) then
+                local part = exit:FindFirstChild("ExitPart")
+                if part then
+                    local d = (part.Position - fromPos).Magnitude
+                    if d < bestDist then best, bestDist = part, d end
+                end
+            end
+        else
+            exitDoors[exit] = nil
+        end
+    end
+    return best
+end
+
+local doorOpenNow = false
 
 -- ================== MAIN UI ==================
 local Window = UI:CreateWindow({
@@ -939,17 +1098,6 @@ local Window = UI:CreateWindow({
 local TabMain = Window:CreateTab("Main")
 
 TabMain:CreateSection("Button")
-
-TabMain:CreateButton({
-    Name = "Teleport ke Button",
-    Callback = function()
-        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local m = root and nearestButton(root.Position, true)
-        if not (m and tpToButton(m)) then
-            UI:Notify({Title = "Button", Content = "Tidak ada button aktif.", Duration = 2.5})
-        end
-    end,
-})
 
 local autoButtonGen = 0
 TabMain:CreateToggle({
@@ -963,31 +1111,104 @@ TabMain:CreateToggle({
             setHold(false)
             return
         end
+        escapeTarget = nil
         task.spawn(function()
             local current = nil
             while autoButtonGen == gen do
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 local hum  = char and char:FindFirstChildOfClass("Humanoid")
-                if root and hum and hum.Health > 0 then
-                    if not current or not current.Parent or current:GetAttribute("FTFDone") == true then
+                if root and hum and hum.Health > 0 and not amChaser() and amFree() and not doorOpenNow then
+                    if escapeTarget and btnAvailable(escapeTarget) then
+                        current = escapeTarget
+                        escapeTarget = nil
+                    end
+                    if not current or not btnAvailable(current) then
                         setHold(false)
-                        current = nearestButton(root.Position, false)
+                        current = nearestButton(root.Position)
                     end
                     if current then
-                        if (current:GetPivot().Position - root.Position).Magnitude > 7 then
+                        if (btnPos(current) - root.Position).Magnitude > 7 then
                             setHold(false)
-                            tpToButton(current)
+                            teleportTo(btnPos(current))
                             task.wait(0.1)
                         end
                         setHold(true)
                     else
                         setHold(false)
                     end
+                else
+                    setHold(false)
                 end
                 task.wait(0.25)
             end
             setHold(false)
+        end)
+    end,
+})
+
+local escapeGen = 0
+TabMain:CreateToggle({
+    Name = "Auto Escape",
+    CurrentValue = false,
+    Flag = "AutoEscape",
+    Callback = function(state)
+        escapeGen = escapeGen + 1
+        local gen = escapeGen
+        if not state then return end
+        task.spawn(function()
+            local last = 0
+            while escapeGen == gen do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if root and not amChaser() and amFree() and not doorOpenNow and os.clock() - last > 1.5 then
+                    for _, cr in ipairs(chaserRoots()) do
+                        if (cr.Position - root.Position).Magnitude <= ESCAPE_RANGE then
+                            local b = safestButton(cr.Position)
+                            if b then
+                                escapeTarget = b
+                                teleportTo(btnPos(b))
+                                last = os.clock()
+                            end
+                            break
+                        end
+                    end
+                end
+                task.wait(0.1)
+            end
+        end)
+    end,
+})
+
+local doorGen = 0
+TabMain:CreateToggle({
+    Name = "Auto Door",
+    CurrentValue = false,
+    Flag = "AutoDoor",
+    Callback = function(state)
+        doorGen = doorGen + 1
+        local gen = doorGen
+        doorOpenNow = false
+        if not state then return end
+        task.spawn(function()
+            local lastTp = 0
+            while doorGen == gen do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if root and not amChaser() and amFree() then
+                    local part = findOpenExit(root.Position)
+                    doorOpenNow = part ~= nil
+                    if part and os.clock() - lastTp > 2 and (part.Position - root.Position).Magnitude > 6 then
+                        lastTp = os.clock()
+                        setHold(false)
+                        teleportTo(part.Position)
+                    end
+                else
+                    doorOpenNow = false
+                end
+                task.wait(0.2)
+            end
+            doorOpenNow = false
         end)
     end,
 })
