@@ -1103,6 +1103,7 @@ local function findOpenExit(fromPos)
 end
 
 local doorOpenNow = false
+local rescuing = false
 
 -- ================== MAIN UI ==================
 local Window = UI:CreateWindow({
@@ -1133,7 +1134,7 @@ TabMain:CreateToggle({
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 local hum  = char and char:FindFirstChildOfClass("Humanoid")
-                if root and hum and hum.Health > 0 and not amChaser() and amFree() and not doorOpenNow and os.clock() >= escapeUntil then
+                if root and hum and hum.Health > 0 and not amChaser() and amFree() and not doorOpenNow and not rescuing and os.clock() >= escapeUntil then
                     if escapeTarget and btnAvailable(escapeTarget) then
                         current = escapeTarget
                         escapeTarget = nil
@@ -1227,6 +1228,97 @@ TabMain:CreateToggle({
                 task.wait(0.2)
             end
             doorOpenNow = false
+        end)
+    end,
+})
+
+-- ================== TOLONG TEMAN DI POD ==================
+local rescueCache, lastRescueScan = {}, 0
+local function scanRescue()
+    lastRescueScan = os.clock()
+    local list, n = {}, 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Attachment") and inst:GetAttribute("FTFAction") == "Rescue" then
+            table.insert(list, inst)
+        end
+        n = n + 1
+        if n % 2000 == 0 then task.wait() end
+    end
+    rescueCache = list
+end
+
+-- pod yang ada temannya (prompt Rescue aktif), dan pemburu tidak lagi berdiri di dekatnya
+local function nearestRescue(fromPos, roots)
+    local valid = {}
+    for _, a in ipairs(rescueCache) do if a.Parent then table.insert(valid, a) end end
+    rescueCache = valid
+    if #rescueCache == 0 and os.clock() - lastRescueScan > 3 then scanRescue() end
+    local best, bestDist = nil, math.huge
+    for _, a in ipairs(rescueCache) do
+        if a:GetAttribute("FTFActive") == true then
+            local pos = a.WorldPosition
+            local safe = true
+            for _, cr in ipairs(roots) do
+                if cr.Parent and (cr.Position - pos).Magnitude <= 15 then safe = false break end
+            end
+            if safe then
+                local d = (pos - fromPos).Magnitude
+                if d < bestDist then best, bestDist = a, d end
+            end
+        end
+    end
+    return best
+end
+
+local rescueGen = 0
+TabMain:CreateToggle({
+    Name = "Auto Rescue",
+    CurrentValue = false,
+    Flag = "AutoRescue",
+    Callback = function(state)
+        rescueGen = rescueGen + 1
+        local gen = rescueGen
+        rescuing = false
+        if not state then
+            setHold(false, "rescue")
+            return
+        end
+        task.spawn(function()
+            local cooldownUntil = 0
+            while rescueGen == gen do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if root and not amChaser() and amFree() and not doorOpenNow and os.clock() >= cooldownUntil then
+                    local roots = chaserRoots()
+                    local a = nearestRescue(root.Position, roots)
+                    if a then
+                        rescuing = true
+                        local started = os.clock()
+                        setHold(false, "btn")
+                        teleportTo(a.WorldPosition)
+                        task.wait(0.1)
+                        setHold(true, "rescue")
+                        while rescueGen == gen and a.Parent and a:GetAttribute("FTFActive") == true
+                            and os.clock() - started < 6 and amFree() do
+                            local r2 = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+                            if not r2 then break end
+                            local danger = false
+                            for _, cr in ipairs(chaserRoots()) do
+                                if (cr.Position - r2.Position).Magnitude <= ESCAPE_RANGE then danger = true break end
+                            end
+                            if danger then break end
+                            if (a.WorldPosition - r2.Position).Magnitude > 7 then teleportTo(a.WorldPosition) end
+                            task.wait(0.15)
+                        end
+                        setHold(false, "rescue")
+                        rescuing = false
+                        cooldownUntil = os.clock() + 1.5
+                    end
+                end
+                task.wait(0.25)
+            end
+            rescuing = false
+            setHold(false, "rescue")
         end)
     end,
 })
@@ -1440,21 +1532,46 @@ TabChaser:CreateToggle({
 
 TabChaser:CreateDivider()
 
-TabChaser:CreateButton({
+local chaseConn = nil
+TabChaser:CreateToggle({
     Name = "Teleport Runner",
-    Callback = function()
-        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        local best, bestDist = nil, math.huge
-        if root then
-            for _, m in ipairs(runnerModels()) do
-                local r = m:FindFirstChild("HumanoidRootPart")
-                local d = r and (r.Position - root.Position).Magnitude
-                if d and d < bestDist then best, bestDist = r, d end
+    CurrentValue = false,
+    Flag = "TeleportRunner",
+    Callback = function(state)
+        if chaseConn then chaseConn:Disconnect() chaseConn = nil end
+        if not state then return end
+        local acc, target = 0, nil
+        chaseConn = RunService.Heartbeat:Connect(function(dt)
+            acc = acc + dt
+            if acc < 0.08 then return end
+            acc = 0
+            if not amChaser() or charAttr("FTFCarrying") == true then return end
+            local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            if not root then return end
+
+            -- kunci target selama masih bebas, kalau tidak pilih runner bebas terdekat
+            local valid = target and target.Parent and target:GetAttribute("FTFRole") == "Runner"
+                and (target:GetAttribute("FTFStatus") or "Free") == "Free" and target:FindFirstChild("HumanoidRootPart")
+            if not valid then
+                target = nil
+                local bestDist = math.huge
+                for _, m in ipairs(runnerModels()) do
+                    if (m:GetAttribute("FTFStatus") or "Free") == "Free" then
+                        local r = m:FindFirstChild("HumanoidRootPart")
+                        local d = (r.Position - root.Position).Magnitude
+                        if d < bestDist then target, bestDist = m, d end
+                    end
+                end
             end
-        end
-        if not best or not teleportTo(best.Position) then
-            UI:Notify({Title = "Teleport", Content = "Tidak ada runner.", Duration = 2.5})
-        end
+            if not target then return end
+
+            local tRoot = target:FindFirstChild("HumanoidRootPart")
+            if tRoot and (tRoot.Position - root.Position).Magnitude > 5 then
+                -- tepat di belakang runner, setinggi dia (tanpa melayang)
+                local pos = tRoot.Position - tRoot.CFrame.LookVector * 3
+                root.CFrame = CFrame.lookAt(pos, Vector3.new(tRoot.Position.X, pos.Y, tRoot.Position.Z))
+            end
+        end)
     end,
 })
 
