@@ -906,7 +906,14 @@ end
 local VIM = nil
 pcall(function() VIM = game:GetService("VirtualInputManager") end)
 local holdingKey = false
-local function setHold(down)
+local holdOwner = nil
+local function setHold(down, owner)
+    if down then
+        holdOwner = owner
+    else
+        if holdOwner ~= nil and holdOwner ~= owner then return end
+        holdOwner = nil
+    end
     if down == holdingKey then return end
     holdingKey = down
     local ok = false
@@ -967,7 +974,7 @@ local function nearestButton(fromPos)
     return best
 end
 
--- button aktif yang paling jauh dari pemburu
+-- button yang paling jauh dari pemburu (utamakan yang aktif, kalau ga ada pakai yang mana saja)
 local function safestButton(chaserPos)
     ensureButtons()
     local best, bestDist = nil, -1
@@ -977,12 +984,20 @@ local function safestButton(chaserPos)
             if d > bestDist then best, bestDist = b, d end
         end
     end
+    if best then return best end
+    for _, b in ipairs(buttonCache) do
+        if b.Parent then
+            local d = (btnPos(b) - chaserPos).Magnitude
+            if d > bestDist then best, bestDist = b, d end
+        end
+    end
     return best
 end
 
 -- ================== PEMBURU ==================
-local ESCAPE_RANGE = 10
+local ESCAPE_RANGE = 20
 local escapeTarget = nil
+local escapeUntil = 0
 
 -- pemburu = karakter ber-attribute FTFRole = "Chaser"
 local function chaserRoots()
@@ -1108,7 +1123,7 @@ TabMain:CreateToggle({
         autoButtonGen = autoButtonGen + 1
         local gen = autoButtonGen
         if not state then
-            setHold(false)
+            setHold(false, "btn")
             return
         end
         escapeTarget = nil
@@ -1118,63 +1133,66 @@ TabMain:CreateToggle({
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
                 local hum  = char and char:FindFirstChildOfClass("Humanoid")
-                if root and hum and hum.Health > 0 and not amChaser() and amFree() and not doorOpenNow then
+                if root and hum and hum.Health > 0 and not amChaser() and amFree() and not doorOpenNow and os.clock() >= escapeUntil then
                     if escapeTarget and btnAvailable(escapeTarget) then
                         current = escapeTarget
                         escapeTarget = nil
                     end
                     if not current or not btnAvailable(current) then
-                        setHold(false)
+                        setHold(false, "btn")
                         current = nearestButton(root.Position)
                     end
                     if current then
                         if (btnPos(current) - root.Position).Magnitude > 7 then
-                            setHold(false)
+                            setHold(false, "btn")
                             teleportTo(btnPos(current))
                             task.wait(0.1)
                         end
-                        setHold(true)
+                        setHold(true, "btn")
                     else
-                        setHold(false)
+                        setHold(false, "btn")
                     end
                 else
-                    setHold(false)
+                    setHold(false, "btn")
                 end
                 task.wait(0.25)
             end
-            setHold(false)
+            setHold(false, "btn")
         end)
     end,
 })
 
-local escapeGen = 0
+local escapeConn = nil
 TabMain:CreateToggle({
     Name = "Auto Escape",
     CurrentValue = false,
     Flag = "AutoEscape",
     Callback = function(state)
-        escapeGen = escapeGen + 1
-        local gen = escapeGen
+        if escapeConn then escapeConn:Disconnect() escapeConn = nil end
         if not state then return end
-        task.spawn(function()
-            local last = 0
-            while escapeGen == gen do
-                local char = LocalPlayer.Character
-                local root = char and char:FindFirstChild("HumanoidRootPart")
-                if root and not amChaser() and amFree() and not doorOpenNow and os.clock() - last > 1.5 then
-                    for _, cr in ipairs(chaserRoots()) do
-                        if (cr.Position - root.Position).Magnitude <= ESCAPE_RANGE then
-                            local b = safestButton(cr.Position)
-                            if b then
-                                escapeTarget = b
-                                teleportTo(btnPos(b))
-                                last = os.clock()
-                            end
-                            break
-                        end
+        local last, roots, lastRefresh = 0, {}, 0
+        escapeConn = RunService.Heartbeat:Connect(function()
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if not root or amChaser() or not amFree() or doorOpenNow then return end
+            local now = os.clock()
+            if now - last < 0.4 then return end
+            if now - lastRefresh > 1 then
+                roots = chaserRoots()
+                lastRefresh = now
+            end
+            local myPos = root.Position
+            for _, cr in ipairs(roots) do
+                if cr.Parent and (cr.Position - myPos).Magnitude <= ESCAPE_RANGE then
+                    local b = safestButton(cr.Position)
+                    if b then
+                        escapeTarget = b
+                        escapeUntil = btnAvailable(b) and 0 or now + 3
+                        teleportTo(btnPos(b))
+                        last = now
                     end
+                    break
                 end
-                task.wait(0.1)
             end
         end)
     end,
@@ -1200,7 +1218,7 @@ TabMain:CreateToggle({
                     doorOpenNow = part ~= nil
                     if part and os.clock() - lastTp > 2 and (part.Position - root.Position).Magnitude > 6 then
                         lastTp = os.clock()
-                        setHold(false)
+                        setHold(false, "door")
                         teleportTo(part.Position)
                     end
                 else
@@ -1209,6 +1227,382 @@ TabMain:CreateToggle({
                 task.wait(0.2)
             end
             doorOpenNow = false
+        end)
+    end,
+})
+
+-- ================== RUNNER (target pengejar) ==================
+local function runnerModels()
+    local list, seen = {}, {}
+    local function check(m)
+        if not m or seen[m] or m == LocalPlayer.Character then return end
+        seen[m] = true
+        if m:GetAttribute("FTFRole") == "Runner" and m:FindFirstChild("HumanoidRootPart") then
+            if m:GetAttribute("FTFStatus") ~= "Escaped" then table.insert(list, m) end
+        end
+    end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer then check(p.Character) end
+    end
+    for _, m in ipairs(workspace:GetChildren()) do
+        if m:IsA("Model") then check(m) end
+    end
+    return list
+end
+
+local function espParent()
+    local ok, h = pcall(function() return gethui and gethui() end)
+    if ok and typeof(h) == "Instance" then return h end
+    local ok2, cg = pcall(function() return game:GetService("CoreGui") end)
+    if ok2 and cg then return cg end
+    return LocalPlayer:WaitForChild("PlayerGui")
+end
+local espHolder = Instance.new("Folder")
+espHolder.Name = "PutzzESP"
+pcall(function() espHolder.Parent = espParent() end)
+
+local function makeBillboard(adornee)
+    local gui = Instance.new("BillboardGui")
+    gui.Size = UDim2.new(0, 170, 0, 34)
+    gui.StudsOffset = Vector3.new(0, 3.2, 0)
+    gui.AlwaysOnTop = true
+    gui.Adornee = adornee
+    gui.Parent = espHolder
+    local label = Instance.new("TextLabel")
+    label.Size = UDim2.new(1, 0, 1, 0)
+    label.BackgroundTransparency = 1
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = 13
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeTransparency = 0.4
+    label.Parent = gui
+    return gui, label
+end
+
+local COLOR_FREE = Color3.fromRGB(110, 130, 255)
+local COLOR_DOWN = Color3.fromRGB(150, 150, 170)
+local COLOR_PROG = Color3.fromRGB(190, 120, 255)
+
+-- ================== TAB CHASER ==================
+local TabChaser = Window:CreateTab("Chaser")
+
+local swingConn = nil
+TabChaser:CreateToggle({
+    Name = "Auto Swing",
+    CurrentValue = false,
+    Flag = "AutoSwing",
+    Callback = function(state)
+        if swingConn then swingConn:Disconnect() swingConn = nil end
+        if not state then return end
+        local last = 0
+        swingConn = RunService.Heartbeat:Connect(function()
+            if not amChaser() then return end
+            local char = LocalPlayer.Character
+            local root = char and char:FindFirstChild("HumanoidRootPart")
+            if not root then return end
+            local now = os.clock()
+            if now - last < 0.3 then return end
+            local target, best = nil, 12
+            for _, m in ipairs(runnerModels()) do
+                if (m:GetAttribute("FTFStatus") or "Free") == "Free" then
+                    local r = m:FindFirstChild("HumanoidRootPart")
+                    local d = r and (r.Position - root.Position).Magnitude
+                    if d and d <= best then target, best = r, d end
+                end
+            end
+            if not target then return end
+            last = now
+            root.CFrame = CFrame.lookAt(root.Position, Vector3.new(target.Position.X, root.Position.Y, target.Position.Z))
+            local tool = char:FindFirstChildOfClass("Tool")
+            if tool then pcall(function() tool:Activate() end) end
+            if VIM then
+                local vp = workspace.CurrentCamera.ViewportSize
+                pcall(function()
+                    VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, true, game, 0)
+                    VIM:SendMouseButtonEvent(vp.X / 2, vp.Y / 2, 0, false, game, 0)
+                end)
+            end
+        end)
+    end,
+})
+
+-- prompt milik pengejar: "Put In" (masukkan ke pod) dan prompt lain (angkat runner)
+local promptCache, lastPromptScan = {}, 0
+local function scanPrompts()
+    lastPromptScan = os.clock()
+    local list, n = {}, 0
+    for _, inst in ipairs(workspace:GetDescendants()) do
+        if inst:IsA("Attachment") and inst:GetAttribute("FTFRole") == "Chaser" and inst:GetAttribute("FTFAction") ~= nil then
+            table.insert(list, inst)
+        end
+        n = n + 1
+        if n % 2000 == 0 then task.wait() end
+    end
+    promptCache = list
+end
+
+local function nearestPrompt(fromPos, putIn)
+    local valid = {}
+    for _, a in ipairs(promptCache) do if a.Parent then table.insert(valid, a) end end
+    promptCache = valid
+    if #promptCache == 0 and os.clock() - lastPromptScan > 3 then scanPrompts() end
+    local best, bestDist = nil, math.huge
+    for _, a in ipairs(promptCache) do
+        local isPut = (a:GetAttribute("FTFAction") == "Put In")
+        if isPut == putIn and a:GetAttribute("FTFActive") ~= false then
+            local d = (a.WorldPosition - fromPos).Magnitude
+            if d < bestDist then best, bestDist = a, d end
+        end
+    end
+    return best
+end
+
+local podGen = 0
+TabChaser:CreateToggle({
+    Name = "Auto Pod",
+    CurrentValue = false,
+    Flag = "AutoPod",
+    Callback = function(state)
+        podGen = podGen + 1
+        local gen = podGen
+        if not state then
+            setHold(false, "pod")
+            return
+        end
+        task.spawn(function()
+            while podGen == gen do
+                local char = LocalPlayer.Character
+                local root = char and char:FindFirstChild("HumanoidRootPart")
+                if root and amChaser() then
+                    local a = nearestPrompt(root.Position, charAttr("FTFCarrying") == true)
+                    if a then
+                        if (a.WorldPosition - root.Position).Magnitude > 7 then
+                            setHold(false, "pod")
+                            teleportTo(a.WorldPosition)
+                            task.wait(0.1)
+                        end
+                        setHold(true, "pod")
+                    else
+                        setHold(false, "pod")
+                    end
+                else
+                    setHold(false, "pod")
+                end
+                task.wait(0.25)
+            end
+            setHold(false, "pod")
+        end)
+    end,
+})
+
+local hbOrig = {}
+local hbGen = 0
+local function restoreHitbox()
+    for root, o in pairs(hbOrig) do
+        if root.Parent then
+            root.Size = o.size
+            root.Transparency = o.transp
+            root.CanCollide = o.collide
+        end
+    end
+    table.clear(hbOrig)
+end
+TabChaser:CreateToggle({
+    Name = "Hitbox",
+    CurrentValue = false,
+    Flag = "Hitbox",
+    Callback = function(state)
+        hbGen = hbGen + 1
+        local gen = hbGen
+        if not state then
+            restoreHitbox()
+            return
+        end
+        task.spawn(function()
+            while hbGen == gen do
+                if amChaser() then
+                    for _, m in ipairs(runnerModels()) do
+                        local r = m:FindFirstChild("HumanoidRootPart")
+                        if r then
+                            if not hbOrig[r] then hbOrig[r] = {size = r.Size, transp = r.Transparency, collide = r.CanCollide} end
+                            r.Size = Vector3.new(12, 12, 12)
+                            r.Transparency = 0.85
+                            r.CanCollide = false
+                        end
+                    end
+                end
+                task.wait(0.5)
+            end
+            restoreHitbox()
+        end)
+    end,
+})
+
+TabChaser:CreateDivider()
+
+TabChaser:CreateButton({
+    Name = "Teleport Runner",
+    Callback = function()
+        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+        local best, bestDist = nil, math.huge
+        if root then
+            for _, m in ipairs(runnerModels()) do
+                local r = m:FindFirstChild("HumanoidRootPart")
+                local d = r and (r.Position - root.Position).Magnitude
+                if d and d < bestDist then best, bestDist = r, d end
+            end
+        end
+        if not best or not teleportTo(best.Position) then
+            UI:Notify({Title = "Teleport", Content = "Tidak ada runner.", Duration = 2.5})
+        end
+    end,
+})
+
+TabChaser:CreateButton({
+    Name = "Teleport Progress",
+    Callback = function()
+        ensureButtons()
+        local best, bestProg = nil, 0
+        for _, b in ipairs(buttonCache) do
+            local prog = b:GetAttribute("FTFProgress")
+            if btnAvailable(b) and type(prog) == "number" and prog > bestProg then best, bestProg = b, prog end
+        end
+        if not best or not teleportTo(btnPos(best)) then
+            UI:Notify({Title = "Teleport", Content = "Tidak ada button berjalan.", Duration = 2.5})
+        end
+    end,
+})
+
+local afkConn = nil
+TabChaser:CreateToggle({
+    Name = "Anti AFK",
+    CurrentValue = false,
+    Flag = "AntiAFK",
+    Callback = function(state)
+        if afkConn then afkConn:Disconnect() afkConn = nil end
+        if not state then return end
+        local VU = game:GetService("VirtualUser")
+        afkConn = LocalPlayer.Idled:Connect(function()
+            pcall(function()
+                VU:CaptureController()
+                VU:ClickButton2(Vector2.new())
+            end)
+        end)
+    end,
+})
+
+-- ================== TAB ESP ==================
+local TabEsp = Window:CreateTab("ESP")
+
+local espRunnerConn = nil
+local espRunnerObjs = {}
+local function clearRunnerEsp()
+    for _, o in pairs(espRunnerObjs) do
+        o.hl:Destroy()
+        o.gui:Destroy()
+    end
+    table.clear(espRunnerObjs)
+end
+TabEsp:CreateToggle({
+    Name = "ESP Runner",
+    CurrentValue = false,
+    Flag = "EspRunner",
+    Callback = function(state)
+        if espRunnerConn then espRunnerConn:Disconnect() espRunnerConn = nil end
+        clearRunnerEsp()
+        if not state then return end
+        local acc = 0
+        espRunnerConn = RunService.Heartbeat:Connect(function(dt)
+            acc = acc + dt
+            if acc < 0.1 then return end
+            acc = 0
+            local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local alive = {}
+            for _, m in ipairs(runnerModels()) do
+                alive[m] = true
+                local root = m:FindFirstChild("HumanoidRootPart")
+                local o = espRunnerObjs[m]
+                if not o then
+                    local hl = Instance.new("Highlight")
+                    hl.Adornee = m
+                    hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+                    hl.FillTransparency = 0.75
+                    hl.OutlineTransparency = 0
+                    hl.Parent = espHolder
+                    local gui, label = makeBillboard(root)
+                    o = {hl = hl, gui = gui, label = label}
+                    espRunnerObjs[m] = o
+                end
+                local free = (m:GetAttribute("FTFStatus") or "Free") == "Free"
+                local col = free and COLOR_FREE or COLOR_DOWN
+                o.hl.FillColor = col
+                o.hl.OutlineColor = col
+                local dist = myRoot and (root.Position - myRoot.Position).Magnitude or 0
+                o.label.Text = string.format("%s  %d", m.Name, dist)
+                o.label.TextColor3 = col
+            end
+            for m, o in pairs(espRunnerObjs) do
+                if not alive[m] then
+                    o.hl:Destroy()
+                    o.gui:Destroy()
+                    espRunnerObjs[m] = nil
+                end
+            end
+        end)
+    end,
+})
+
+local espBtnConn = nil
+local espBtnObjs = {}
+local function clearButtonEsp()
+    for _, o in pairs(espBtnObjs) do o.gui:Destroy() end
+    table.clear(espBtnObjs)
+end
+TabEsp:CreateToggle({
+    Name = "ESP Button",
+    CurrentValue = false,
+    Flag = "EspButton",
+    Callback = function(state)
+        if espBtnConn then espBtnConn:Disconnect() espBtnConn = nil end
+        clearButtonEsp()
+        if not state then return end
+        local acc = 0
+        espBtnConn = RunService.Heartbeat:Connect(function(dt)
+            acc = acc + dt
+            if acc < 0.2 then return end
+            acc = 0
+            ensureButtons()
+            local myRoot = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
+            local alive = {}
+            for _, b in ipairs(buttonCache) do
+                if b.Parent then
+                    alive[b] = true
+                    local o = espBtnObjs[b]
+                    if not o then
+                        local adornee = b
+                        if b:IsA("Model") then adornee = b:FindFirstChildWhichIsA("BasePart", true) end
+                        if adornee then
+                            local gui, label = makeBillboard(adornee)
+                            o = {gui = gui, label = label}
+                            espBtnObjs[b] = o
+                        end
+                    end
+                    if o then
+                        local prog = b:GetAttribute("FTFProgress")
+                        local pct = math.floor((type(prog) == "number" and prog or 0) * 100 + 0.5)
+                        local avail = btnAvailable(b)
+                        local dist = myRoot and (btnPos(b) - myRoot.Position).Magnitude or 0
+                        o.label.Text = string.format("%d%%  %d", pct, dist)
+                        o.label.TextColor3 = (not avail and COLOR_DOWN) or (pct > 0 and COLOR_PROG) or COLOR_FREE
+                    end
+                end
+            end
+            for b, o in pairs(espBtnObjs) do
+                if not alive[b] then
+                    o.gui:Destroy()
+                    espBtnObjs[b] = nil
+                end
+            end
         end)
     end,
 })
