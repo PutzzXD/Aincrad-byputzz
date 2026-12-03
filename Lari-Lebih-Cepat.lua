@@ -894,144 +894,142 @@ local function amFree()
     return s == nil or s == "Free"
 end
 
+local releaseHold = function() end
+
 local function teleportTo(pos)
     local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
     if not root then return false end
     root.AssemblyLinearVelocity = Vector3.zero
     root.CFrame = CFrame.new(pos + Vector3.new(0, 3.5, 0))
+    releaseHold()
     return true
 end
 
--- ================== TAHAN TOMBOL INTERAKSI (versi HP) ==================
--- Langsung menekan ProximityPrompt lewat kode, jadi tidak butuh tombol E / tombol interaksi di layar HP.
--- Tombol E (VirtualInputManager) hanya dipakai kalau tidak ada prompt di dekat target.
+-- ================== TAHAN TOMBOL INTERAKSI ==================
+-- HP: cari tombol interaksi di layar lalu sentuh & tahan. PC: tombol E.
 local VIM = nil
 pcall(function() VIM = game:GetService("VirtualInputManager") end)
+local GuiService = game:GetService("GuiService")
 
-local promptCache = {}
-local function addPrompt(d) if d:IsA("ProximityPrompt") then promptCache[d] = true end end
-task.spawn(function()
-    local n = 0
-    for _, d in ipairs(workspace:GetDescendants()) do
-        addPrompt(d)
-        n = n + 1
-        if n % 1500 == 0 then task.wait() end
-    end
-end)
-workspace.DescendantAdded:Connect(addPrompt)
-workspace.DescendantRemoving:Connect(function(d) promptCache[d] = nil end)
+local INTERACT_WORDS = {"interact", "activate", "action", "use", "hold", "press"}
+local holdOwner, holdWanted = nil, false
+local keyDown, touchPos, cachedBtn = false, nil, nil
+local lastFind, holdBlockUntil = 0, 0
 
-local function promptPos(pr)
-    local par = pr.Parent
-    if not par then return nil end
-    if par:IsA("Attachment") then return par.WorldPosition end
-    if par:IsA("BasePart") then return par.Position end
-    if par:IsA("Model") then return par:GetPivot().Position end
-    return nil
-end
-
--- prompt aktif terdekat dari sebuah posisi
-local function findPrompt(pos)
-    local best, bestDist = nil, math.huge
-    for pr in pairs(promptCache) do
-        if pr.Parent and pr.Enabled then
-            local pp = promptPos(pr)
-            if pp then
-                local d = (pp - pos).Magnitude
-                if d < bestDist and d <= math.max(pr.MaxActivationDistance, 10) + 5 then
-                    best, bestDist = pr, d
-                end
-            end
-        end
-    end
-    return best
-end
-
-local holdingKey = false      -- sedang menahan sesuatu (prompt atau tombol E)
-local keyDown = false         -- tombol E cadangan sedang ditekan
-local heldPrompt = nil
-local holdOwner = nil
-local fireToken = 0
-
-local function releaseAll()
-    fireToken = fireToken + 1
-    if heldPrompt then
-        local pr = heldPrompt
-        heldPrompt = nil
-        pcall(function() pr:InputHoldEnd() end)
-    end
-    if keyDown then
-        keyDown = false
-        local ok = false
-        if VIM then ok = pcall(function() VIM:SendKeyEvent(false, Enum.KeyCode.E, false, game) end) end
-        if not ok and keyrelease then pcall(keyrelease, 0x45) end
-    end
-    holdingKey = false
-end
-
-local function pressPrompt(pr)
-    pcall(function() pr.RequiresLineOfSight = false end)
-    -- cara 1: tahan prompt seperti jari menekan tombolnya
-    if pcall(function() pr:InputHoldBegin() end) then
-        heldPrompt = pr
-        return true
-    end
-    -- cara 2: fireproximityprompt berulang
-    if fireproximityprompt then
-        heldPrompt = nil
-        local token = fireToken
-        task.spawn(function()
-            while fireToken == token and pr.Parent and pr.Enabled do
-                pcall(function()
-                    pr.HoldDuration = 0
-                    fireproximityprompt(pr)
-                end)
-                task.wait(0.05)
-            end
-        end)
-        return true
+local function wordsIn(s)
+    s = string.lower(tostring(s or ""))
+    for _, w in ipairs(INTERACT_WORDS) do
+        if string.find(s, w, 1, true) then return true end
     end
     return false
 end
 
--- down=true: tahan interaksi di dekat `pos` (default: posisi pemain). down=false: lepas.
-local function setHold(down, owner, pos)
+local function shown(g)
+    if g.AbsoluteSize.X <= 0 or g.AbsoluteSize.Y <= 0 then return false end
+    local cur = g
+    while cur and not cur:IsA("PlayerGui") do
+        if cur:IsA("GuiObject") and not cur.Visible then return false end
+        if cur:IsA("ScreenGui") and not cur.Enabled then return false end
+        cur = cur.Parent
+    end
+    return true
+end
+
+local function labelMatches(g)
+    if g:IsA("TextButton") and wordsIn(g.Text) then return true end
+    for _, d in ipairs(g:GetDescendants()) do
+        if d:IsA("TextLabel") and wordsIn(d.Text) then return true end
+    end
+    return false
+end
+
+local function findInteractButton()
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pg then return nil end
+    for _, g in ipairs(pg:GetDescendants()) do
+        if g:IsA("GuiButton") then
+            local sg = g:FindFirstAncestorOfClass("ScreenGui")
+            if sg and not string.find(sg.Name, "Putzz", 1, true) and shown(g) then
+                if wordsIn(g.Name) or labelMatches(g) then return g end
+            end
+        end
+    end
+    return nil
+end
+
+local function guiCenter(g)
+    local p = g.AbsolutePosition + g.AbsoluteSize / 2
+    local sg = g:FindFirstAncestorOfClass("ScreenGui")
+    if sg and not sg.IgnoreGuiInset then p = p + GuiService:GetGuiInset() end
+    return p
+end
+
+local function touchDown(pos)
+    if not VIM then return end
+    pcall(function() VIM:SendTouchEvent(7, 0, pos.X, pos.Y) end)
+    pcall(function() VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, true, game, 0) end)
+end
+
+local function touchUp(pos)
+    if not VIM then return end
+    pcall(function() VIM:SendTouchEvent(7, 2, pos.X, pos.Y) end)
+    pcall(function() VIM:SendMouseButtonEvent(pos.X, pos.Y, 0, false, game, 0) end)
+end
+
+local function keyEvent(down)
+    local ok = false
+    if VIM then ok = pcall(function() VIM:SendKeyEvent(down, Enum.KeyCode.E, false, game) end) end
+    if not ok then
+        if down and keypress then pcall(keypress, 0x45) elseif (not down) and keyrelease then pcall(keyrelease, 0x45) end
+    end
+end
+
+local function setHold(down, owner)
     if down then
-        holdOwner = owner
+        holdOwner, holdWanted = owner, true
     else
         if holdOwner ~= nil and holdOwner ~= owner then return end
-        holdOwner = nil
-        if holdingKey then releaseAll() end
-        return
+        holdOwner, holdWanted = nil, false
     end
-
-    if not pos then
-        local root = LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")
-        if not root then return end
-        pos = root.Position
-    end
-
-    local pr = findPrompt(pos)
-    if pr then
-        if heldPrompt == pr and pr.Enabled then
-            holdingKey = true
-            return
-        end
-        releaseAll()
-        if pressPrompt(pr) then
-            holdingKey = true
-            return
-        end
-    end
-
-    -- cadangan: tombol E
-    if keyDown then return end
-    local ok = false
-    if VIM then ok = pcall(function() VIM:SendKeyEvent(true, Enum.KeyCode.E, false, game) end) end
-    if not ok and keypress then ok = pcall(keypress, 0x45) end
-    keyDown = ok
-    holdingKey = ok
 end
+
+-- dipanggil tiap habis teleport: lepas dulu supaya prompt baru dapat tekan baru
+releaseHold = function()
+    if touchPos then touchUp(touchPos) touchPos = nil end
+    if keyDown then keyEvent(false) keyDown = false end
+    cachedBtn = nil
+    holdBlockUntil = os.clock() + 0.05
+end
+
+-- driver: tiap frame menjaga kondisi tahan (tombol bisa muncul/hilang setelah teleport)
+RunService.Heartbeat:Connect(function()
+    if os.clock() < holdBlockUntil then return end
+    if holdWanted ~= keyDown then
+        keyDown = holdWanted
+        keyEvent(keyDown)
+    end
+    if not UserInputService.TouchEnabled then return end
+    if holdWanted then
+        if cachedBtn and not (cachedBtn.Parent and shown(cachedBtn)) then
+            if touchPos then touchUp(touchPos) touchPos = nil end
+            cachedBtn = nil
+        end
+        if not cachedBtn and os.clock() - lastFind > 0.1 then
+            lastFind = os.clock()
+            cachedBtn = findInteractButton()
+        end
+        if cachedBtn then
+            local pos = guiCenter(cachedBtn)
+            if not touchPos then
+                touchDown(pos)
+                touchPos = pos
+            end
+        end
+    elseif touchPos then
+        touchUp(touchPos)
+        touchPos = nil
+    end
+end)
 
 -- ================== BUTTON ==================
 -- button = Attachment ber-attribute FTFObject="Button" (cadangan: Model ber-attribute FTFProgress)
@@ -1240,7 +1238,6 @@ TabMain:CreateToggle({
         escapeTarget = nil
         task.spawn(function()
             local current = nil
-            local lastProg, lastProgT = nil, os.clock()
             while autoButtonGen == gen do
                 local char = LocalPlayer.Character
                 local root = char and char:FindFirstChild("HumanoidRootPart")
@@ -1253,32 +1250,13 @@ TabMain:CreateToggle({
                     if not current or not btnAvailable(current) then
                         setHold(false, "btn")
                         current = nearestButton(root.Position)
-                        lastProg, lastProgT = nil, os.clock()
                     end
                     if current then
-                        local bp = btnPos(current)
-                        if (bp - root.Position).Magnitude > 7 then
+                        if (btnPos(current) - root.Position).Magnitude > 7 then
                             setHold(false, "btn")
-                            teleportTo(bp)
-                            task.wait(0.05)
-                            lastProg, lastProgT = nil, os.clock()
+                            teleportTo(btnPos(current))
                         end
-                        setHold(true, "btn", bp)
-
-                        -- watchdog: progress macet 1.2 detik -> lepas & tekan ulang
-                        local prog = current:GetAttribute("FTFProgress")
-                        if type(prog) == "number" then
-                            if prog ~= lastProg then
-                                lastProg, lastProgT = prog, os.clock()
-                            elseif os.clock() - lastProgT > 1.2 then
-                                setHold(false, "btn")
-                                task.wait(0.05)
-                                teleportTo(bp)
-                                task.wait(0.05)
-                                setHold(true, "btn", bp)
-                                lastProgT = os.clock()
-                            end
-                        end
+                        setHold(true, "btn")
                     else
                         setHold(false, "btn")
                     end
