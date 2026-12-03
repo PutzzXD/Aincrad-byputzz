@@ -1,11 +1,21 @@
--- ================== EGG FARM TAB (Break and Steal an Egg) ==================
--- Tempel blok ini di script UI "Lari Lebih Cepat" SEBELUM baris:
---     pcall(function() UI:LoadConfiguration() end)
--- Memakai: Window, LocalPlayer, Players, RunService (sudah ada di script).
--- Alur: TP ke telur terdekat di zona -> equip Pickaxe -> pukul -> TP ke base -> tunggu -> TP balik.
--- Tidak menembak remote apa pun; hanya memakai tool Pickaxe dan teleport.
+-- ================== EGG FARM (Break and Steal an Egg) - Rayfield UI ==================
+-- Jalankan lewat executor di dalam game.
 
-local TabEgg = Window:CreateTab("Egg Farm")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local Window = Rayfield:CreateWindow({
+    Name = "Putzzdev XIT | Egg Farm",
+    LoadingTitle = "Break and Steal an Egg",
+    LoadingSubtitle = "by Putzzdev",
+    ConfigurationSaving = {Enabled = true, FolderName = "PutzzdevXIT", FileName = "EggFarm"},
+    KeySystem = false,
+})
+
+local TabEgg = Window:CreateTab("Egg Farm", 4483362458)
 
 local EGG = {
     Zone      = "Zone1",
@@ -174,7 +184,7 @@ local function farmLoop(gen)
     end
 end
 
--- ---------- UI ----------
+-- ---------- UI (Rayfield) ----------
 TabEgg:CreateSection("Auto Farm")
 
 local zoneList = {}
@@ -183,8 +193,11 @@ for i = 1, 15 do zoneList[i] = "Zone" .. i end
 TabEgg:CreateDropdown({
     Name = "Zona",
     Options = zoneList,
-    Callback = function(v)
-        EGG.Zone = (typeof(v) == "table" and v[1]) or v
+    CurrentOption = {"Zone1"},
+    MultipleOptions = false,
+    Flag = "EggZone",
+    Callback = function(opt)
+        EGG.Zone = (typeof(opt) == "table" and opt[1]) or opt
     end,
 })
 
@@ -217,5 +230,8 @@ TabEgg:CreateToggle({
 TabEgg:CreateToggle({
     Name = "Debug Log (F9)",
     CurrentValue = true,
+    Flag = "EggDebug",
     Callback = function(v) EGG.Debug = v end,
 })
+
+Rayfield:LoadConfiguration()
