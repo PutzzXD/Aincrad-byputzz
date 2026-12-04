@@ -1545,6 +1545,36 @@ local function loadMainScript()
         end,
     })
 
+    -- ===== JUMP HACK =====
+    local jumpDefault = 50
+    TabMain:CreateToggle({
+        Name = "Jump Hack",
+        CurrentValue = false,
+        Flag = "JumpHack",
+        Callback = function(state)
+            local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+            if state then
+                if hum then jumpDefault = hum.JumpPower end
+                jumpPowerEnabled = true
+            else
+                jumpPowerEnabled = false
+                if hum then hum.UseJumpPower = true hum.JumpPower = jumpDefault end
+            end
+        end,
+    })
+
+    TabMain:CreateSlider({
+        Name = "Jump Power",
+        Range = {50, 500},
+        Increment = 5,
+        Suffix = "",
+        CurrentValue = jumpPowerValue,
+        Flag = "JumpPower",
+        Callback = function(val)
+            jumpPowerValue = val
+        end,
+    })
+
     TabMain:CreateToggle({
         Name = "God Mode",
         CurrentValue = false,
