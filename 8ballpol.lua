@@ -1,237 +1,458 @@
--- ================== EGG FARM (Break and Steal an Egg) - Rayfield UI ==================
--- Jalankan lewat executor di dalam game.
+-- ================== CHIP BOM HUB v2 - Rayfield UI ==================
+-- Game: Tebak Bendera atau Tamparan! (PlaceId: 132984977120899)
+-- Fokus: Auto Answer + Auto Type dalam 1-2 detik
 
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
 local LocalPlayer = Players.LocalPlayer
 
+-- ================== LOAD RAYFIELD ==================
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
 
 local Window = Rayfield:CreateWindow({
-    Name = "Putzzdev XIT | Egg Farm",
-    LoadingTitle = "Break and Steal an Egg",
-    LoadingSubtitle = "by Putzzdev",
-    ConfigurationSaving = {Enabled = true, FolderName = "PutzzdevXIT", FileName = "EggFarm"},
+    Name = "Chip Bom Hub",
+    LoadingTitle = "Chip Bom Hub v2",
+    LoadingSubtitle = "Tebak Bendera atau Tamparan!",
+    Theme = "Default",
+    DisableRayfieldPrompts = false,
+    DisableBuildWarnings = true,
+    ConfigurationSaving = { Enabled = false },
     KeySystem = false,
 })
 
-local TabEgg = Window:CreateTab("Egg Farm", 4483362458)
-
-local EGG = {
-    Zone      = "Zone1",
-    HitDelay  = 0.12,   -- jeda antar pukulan
-    MaxHits   = 60,     -- batas pukulan per telur sebelum pindah target
-    DepositWait = 1.2,  -- lama menunggu di base
-    Debug     = true,
-}
-local eggGen = 0
-local cachedBase
-
-local function dbg(...)
-    if EGG.Debug then print("[EggFarm]", ...) end
+-- ================== REMOTES ==================
+local MatchRemotes = ReplicatedStorage:WaitForChild("MatchRemotes", 10)
+local function getRemote(name)
+    return MatchRemotes and MatchRemotes:FindFirstChild(name)
 end
 
-local function getRoot()
-    local c = LocalPlayer.Character
-    return c and c:FindFirstChild("HumanoidRootPart"), c and c:FindFirstChildOfClass("Humanoid"), c
-end
+local SubmitAnswer = getRemote("SubmitAnswer")
+local AnswerResult = getRemote("AnswerResult")
+local TurnState    = getRemote("TurnState")
+local MatchState   = getRemote("MatchState")
+local QuickPlay    = getRemote("QuickPlay")
+local PlayAgain    = getRemote("PlayAgain")
+local Practice     = getRemote("Practice")
+local LeaveQueue   = getRemote("LeaveQueue")
 
-local function tp(pos)
-    local root = getRoot()
-    if root then root.CFrame = CFrame.new(pos + Vector3.new(0, 3, 0)) end
-end
+-- ================== COUNTRY DATA ==================
+local CountryData = nil
+pcall(function()
+    CountryData = require(ReplicatedStorage:WaitForChild("CountryData", 5))
+end)
 
--- ---------- base milik kita ----------
-local function findMyBase()
-    if cachedBase and cachedBase.Parent then return cachedBase end
-    local plots = workspace:FindFirstChild("Plots")
-    if not plots then return nil end
-    local names = {string.lower(LocalPlayer.Name), string.lower(LocalPlayer.DisplayName)}
-    for _, base in ipairs(plots:GetChildren()) do
-        local owner = base:GetAttribute("Owner") or base:GetAttribute("OwnerId") or base:GetAttribute("UserId")
-        if owner == LocalPlayer.UserId or owner == LocalPlayer.Name then
-            cachedBase = base
-            return base
-        end
-        for _, d in ipairs(base:GetDescendants()) do
-            if d:IsA("TextLabel") and d.Name == "Name" then
-                local t = string.lower(d.Text)
-                if t == names[1] or t == names[2] or string.find(t, names[1], 1, true) then
-                    cachedBase = base
-                    return base
+-- ================== STATE ==================
+local autoAnswerEnabled = false
+local autoTypeEnabled   = false
+local answerDelay       = 1.0   -- default 1 detik
+local currentAnswer     = nil
+local currentFlagId     = nil
+local isMyTurn          = false
+
+-- ================== UTILITY: CARI TEXTBOX AKTIF ==================
+local function findAnswerTextBox()
+    -- Cari TextBox input jawaban di PlayerGui
+    local gui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not gui then return nil end
+
+    local function searchGui(parent)
+        for _, obj in ipairs(parent:GetChildren()) do
+            if obj:IsA("TextBox") and obj.Visible then
+                -- Cari yang kelihatan seperti input jawaban
+                local name = obj.Name:lower()
+                if name:find("answer") or name:find("input") or name:find("guess")
+                   or name:find("text") or name:find("jawab") or obj.PlaceholderText ~= "" then
+                    return obj
                 end
             end
+            local found = searchGui(obj)
+            if found then return found end
         end
+        return nil
+    end
+
+    -- Cari semua textbox yang visible
+    local function getAllTextBoxes(parent, results)
+        results = results or {}
+        for _, obj in ipairs(parent:GetDescendants()) do
+            if obj:IsA("TextBox") and obj.Visible and obj.Active then
+                table.insert(results, obj)
+            end
+        end
+        return results
+    end
+
+    local boxes = getAllTextBoxes(gui)
+    if #boxes > 0 then
+        -- Ambil textbox pertama yang aktif/visible
+        return boxes[1]
     end
     return nil
 end
 
-local function basePos()
-    local base = findMyBase()
-    if not base then return nil end
-    local att = base:FindFirstChild("PlaceAnimal", true)
-    if att and att:IsA("Attachment") then return att.WorldPosition end
-    local sp = base:FindFirstChild("SpawnPoint")
-    if sp then return sp.Position end
-    return base:GetPivot().Position
-end
+-- ================== UTILITY: AUTO TYPE ==================
+local function typeAnswer(text)
+    if not text or text == "" then return end
 
--- ---------- telur ----------
-local function eggPos(m)
-    local ok, cf = pcall(function() return m:GetPivot() end)
-    return ok and cf.Position or nil
-end
+    -- Coba cara 1: langsung set Text di TextBox
+    local textBox = findAnswerTextBox()
+    if textBox then
+        textBox:CaptureFocus()
+        task.wait(0.1)
+        textBox.Text = ""
+        task.wait(0.05)
 
-local function nearestEgg(zoneName)
-    local root = getRoot()
-    if not root then return nil end
-    local zones = workspace:FindFirstChild("Build") and workspace.Build:FindFirstChild("ZoneBuilds")
-    local zone = zones and zones:FindFirstChild(zoneName)
-    local folder = zone and zone:FindFirstChild("Eggs")
-    if not folder then return nil end
-    local best, bestD
-    for _, m in ipairs(folder:GetDescendants()) do
-        -- telur = Model bernama "1: Rainbow Egg" yang punya anak "Egg"
-        if m:IsA("Model") and m:FindFirstChild("Egg") and string.find(m.Name, "Egg", 1, true) then
-            local p = eggPos(m)
-            if p then
-                local d = (p - root.Position).Magnitude
-                if not bestD or d < bestD then best, bestD = m, d end
-            end
+        -- Ketik karakter per karakter biar keliatan natural
+        for i = 1, #text do
+            textBox.Text = string.sub(text, 1, i)
+            task.wait(0.05)
         end
-    end
-    return best
-end
 
--- ---------- pickaxe ----------
-local function equipPickaxe()
-    local _, hum, char = getRoot()
-    if not hum then return nil end
-    local function isPick(t) return t:IsA("Tool") and string.find(string.lower(t.Name), "pickaxe", 1, true) end
-    for _, t in ipairs(char:GetChildren()) do if isPick(t) then return t end end
-    local bp = LocalPlayer:FindFirstChildOfClass("Backpack")
-    if bp then
-        for _, t in ipairs(bp:GetChildren()) do
-            if isPick(t) then hum:EquipTool(t) task.wait(0.15) return t end
-        end
+        -- Tekan Enter
+        task.wait(0.1)
+        textBox:ReleaseFocus(true)  -- true = simulasi Enter
+        return true
     end
-end
 
--- ---------- sedang membawa hewan? ----------
--- Detail mekanik belum diketahui pasti, jadi dicek beberapa cara.
-local function isCarrying()
-    local _, _, char = getRoot()
-    if not char then return false end
-    for _, k in ipairs({"Carrying", "Carried", "CarryingAnimal", "CarriedAnimal", "HasAnimal"}) do
-        if char:GetAttribute(k) or LocalPlayer:GetAttribute(k) then return true end
-    end
-    for _, c in ipairs(char:GetChildren()) do
-        if not c:IsA("Accessory") and not c:IsA("Tool") and (c:IsA("Model") or c:IsA("BasePart")) then
-            local n = string.lower(c.Name)
-            if string.find(n, "carr", 1, true) or string.find(n, "animal", 1, true) or string.find(n, "pet", 1, true) then
-                return true
-            end
+    -- Cara 2: pakai VirtualInputManager keyboard simulation
+    pcall(function()
+        -- Focus dulu ke game
+        for i = 1, #text do
+            local char = string.sub(text, i, i)
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Unknown, false, game)
+            task.wait(0.03)
         end
-    end
+    end)
+
     return false
 end
 
--- ---------- loop utama ----------
-local function farmLoop(gen)
-    while eggGen == gen do
-        local root, hum = getRoot()
-        if not (root and hum and hum.Health > 0) then task.wait(1) continue end
+-- ================== CARI JAWABAN DARI DATA TURN ==================
+local function extractAnswer(data)
+    if type(data) == "string" then return data end
+    if type(data) ~= "table" then return nil end
 
-        local egg = nearestEgg(EGG.Zone)
-        if not egg then
-            dbg("tidak ada telur di", EGG.Zone)
-            task.wait(1.5)
-            continue
+    -- Field-field yang umum dipakai game quiz Roblox
+    local fields = {
+        "answer", "Answer", "country", "Country",
+        "name", "Name", "correctAnswer", "CorrectAnswer",
+        "flag", "Flag", "countryName", "CountryName",
+    }
+
+    for _, field in ipairs(fields) do
+        if data[field] and type(data[field]) == "string" and data[field] ~= "" then
+            return data[field]
         end
-
-        local ep = eggPos(egg)
-        local tool = equipPickaxe()
-        if not tool then dbg("Pickaxe tidak ditemukan") task.wait(1.5) continue end
-
-        tp(ep + Vector3.new(0, 0, 4))
-        task.wait(0.2)
-
-        -- pukul sampai telur hilang / kita membawa hewan / batas pukulan
-        local hits = 0
-        while eggGen == gen and egg.Parent and hits < EGG.MaxHits and not isCarrying() do
-            local r2 = getRoot()
-            if r2 and (r2.Position - ep).Magnitude > 12 then tp(ep + Vector3.new(0, 0, 4)) end
-            tool = equipPickaxe() or tool
-            pcall(function() tool:Activate() end)
-            hits += 1
-            task.wait(EGG.HitDelay)
-        end
-        if eggGen ~= gen then break end
-        dbg("selesai memukul:", egg.Name, "hits =", hits, "carrying =", isCarrying())
-
-        -- setor ke base
-        local bp = basePos()
-        if bp then
-            tp(bp)
-            task.wait(EGG.DepositWait)
-            dbg("setor di base")
-        else
-            dbg("base tidak ditemukan - cek findMyBase()")
-            task.wait(1)
-        end
-        -- loop berikutnya otomatis TP lagi ke telur terdekat
-        task.wait(0.2)
     end
+
+    -- Kalau ada countryId / flagId, lookup di CountryData
+    local idFields = {"countryId", "flagId", "id", "countryID", "flagID"}
+    for _, field in ipairs(idFields) do
+        if data[field] then
+            local flagId = data[field]
+            currentFlagId = flagId
+            if CountryData then
+                local ok, result = pcall(function()
+                    local entry = CountryData[flagId] or CountryData[tostring(flagId)]
+                    if type(entry) == "table" then
+                        return entry.name or entry.Name or entry[1] or entry.country
+                    elseif type(entry) == "string" then
+                        return entry
+                    end
+                end)
+                if ok and result then return tostring(result) end
+            end
+            break
+        end
+    end
+
+    -- Coba cari nama negara dari FlagCache di PlayerGui
+    if currentFlagId then
+        local gui = LocalPlayer:FindFirstChild("PlayerGui")
+        local flagCache = gui and gui:FindFirstChild("FlagCache", true)
+        if flagCache then
+            for _, img in ipairs(flagCache:GetChildren()) do
+                if img:IsA("ImageLabel") and (img.Name == tostring(currentFlagId)) then
+                    -- Nama dari flagCache
+                    return img.Name
+                end
+            end
+        end
+    end
+
+    return nil
 end
 
--- ---------- UI (Rayfield) ----------
-TabEgg:CreateSection("Auto Farm")
+-- ================== HOOK TURN STATE ==================
+if TurnState then
+    TurnState.OnClientEvent:Connect(function(...)
+        local args = {...}
+        currentAnswer = nil
+        isMyTurn = false
 
-local zoneList = {}
-for i = 1, 15 do zoneList[i] = "Zone" .. i end
+        for _, v in ipairs(args) do
+            -- Cek apakah giliran kita
+            if type(v) == "table" then
+                local player = v.player or v.Player or v.guesser or v.Guesser
+                if player == LocalPlayer or player == LocalPlayer.Name then
+                    isMyTurn = true
+                end
+            end
 
-TabEgg:CreateDropdown({
-    Name = "Zona",
-    Options = zoneList,
-    CurrentOption = {"Zone1"},
-    MultipleOptions = false,
-    Flag = "EggZone",
-    Callback = function(opt)
-        EGG.Zone = (typeof(opt) == "table" and opt[1]) or opt
-    end,
-})
+            -- Ambil jawaban
+            local ans = extractAnswer(v)
+            if ans and ans ~= "" then
+                currentAnswer = ans
+            end
+        end
 
-TabEgg:CreateSlider({
-    Name = "Jeda Pukulan",
-    Range = {5, 100},
-    Increment = 1,
-    Suffix = " x0.01s",
-    CurrentValue = 12,
-    Flag = "EggHitDelay",
-    Callback = function(v) EGG.HitDelay = v / 100 end,
-})
+        -- Update label di UI
+        pcall(function()
+            if detectedLabel then
+                if currentAnswer then
+                    detectedLabel:Set("🏳 Jawaban: " .. currentAnswer)
+                else
+                    detectedLabel:Set("⏳ Menunggu data dari server...")
+                end
+            end
+        end)
 
-TabEgg:CreateToggle({
-    Name = "Auto Hit + Setor ke Base",
-    CurrentValue = false,
-    Flag = "AutoEggFarm",
-    Callback = function(state)
-        eggGen += 1
-        if state then
-            local gen = eggGen
-            task.spawn(function()
-                local ok, err = pcall(farmLoop, gen)
-                if not ok then warn("[EggFarm] error: " .. tostring(err)) end
+        -- Auto kirim jawaban
+        if autoAnswerEnabled and currentAnswer and SubmitAnswer then
+            task.delay(answerDelay, function()
+                if autoAnswerEnabled and currentAnswer then
+                    local ok, err = pcall(function()
+                        SubmitAnswer:FireServer(currentAnswer)
+                    end)
+                    if ok then
+                        Rayfield:Notify({
+                            Title   = "✅ Auto Answer",
+                            Content = "Jawaban: " .. currentAnswer,
+                            Duration = 2,
+                            Image   = 4483362458,
+                        })
+                    end
+                end
             end)
+        end
+
+        -- Auto type ke textbox
+        if autoTypeEnabled and currentAnswer then
+            task.delay(answerDelay, function()
+                if autoTypeEnabled and currentAnswer then
+                    local typed = typeAnswer(currentAnswer)
+                    if typed then
+                        Rayfield:Notify({
+                            Title   = "⌨️ Auto Type",
+                            Content = "Ketik: " .. currentAnswer,
+                            Duration = 2,
+                            Image   = 4483362458,
+                        })
+                    end
+                end
+            end)
+        end
+    end)
+end
+
+-- Hook MatchState untuk tau kapan match mulai/selesai
+if MatchState then
+    MatchState.OnClientEvent:Connect(function(state, ...)
+        currentAnswer = nil
+        currentFlagId = nil
+        pcall(function()
+            if detectedLabel then
+                detectedLabel:Set("🔄 Match state: " .. tostring(state))
+            end
+        end)
+    end)
+end
+
+-- Hook AnswerResult untuk konfirmasi
+if AnswerResult then
+    AnswerResult.OnClientEvent:Connect(function(...)
+        local args = {...}
+        if type(args[1]) == "table" then
+            local d = args[1]
+            local correct = d.correct or d.isCorrect or d.Correct
+            local ans = d.answer or d.correctAnswer or currentAnswer or "?"
+            if correct then
+                Rayfield:Notify({Title="✅ Benar!", Content=tostring(ans), Duration=2, Image=4483362458})
+            else
+                Rayfield:Notify({Title="❌ Salah", Content="Jawaban benar: "..tostring(ans), Duration=2, Image=4483362458})
+            end
+        end
+    end)
+end
+
+-- ================== TAB MAIN (AUTO ANSWER) ==================
+local TabMain = Window:CreateTab("Auto Answer", "zap")
+
+TabMain:CreateSection("🤖 Auto Submit Jawaban")
+TabMain:CreateLabel("Otomatis fire remote SubmitAnswer ke server.")
+
+TabMain:CreateToggle({
+    Name         = "Auto Answer (Remote)",
+    CurrentValue = false,
+    Flag         = "AutoAnswer",
+    Callback     = function(state)
+        autoAnswerEnabled = state
+        if state then
+            Rayfield:Notify({Title="Auto Answer ON", Content="Akan otomatis jawab saat giliran.", Duration=3, Image=4483362458})
         end
     end,
 })
 
-TabEgg:CreateToggle({
-    Name = "Debug Log (F9)",
-    CurrentValue = true,
-    Flag = "EggDebug",
-    Callback = function(v) EGG.Debug = v end,
+TabMain:CreateDivider()
+TabMain:CreateSection("⌨️ Auto Type (Ketik di TextBox)")
+TabMain:CreateLabel("Ketik jawaban otomatis ke kotak input di game.")
+
+TabMain:CreateToggle({
+    Name         = "Auto Type (TextBox)",
+    CurrentValue = false,
+    Flag         = "AutoType",
+    Callback     = function(state)
+        autoTypeEnabled = state
+        if state then
+            Rayfield:Notify({Title="Auto Type ON", Content="Akan otomatis ketik jawaban.", Duration=3, Image=4483362458})
+        end
+    end,
 })
 
-Rayfield:LoadConfiguration()
+TabMain:CreateDivider()
+TabMain:CreateSection("⏱️ Timing")
+
+TabMain:CreateSlider({
+    Name         = "Delay Jawab",
+    Range        = {0.5, 3},
+    Increment    = 0.1,
+    Suffix       = " detik",
+    CurrentValue = 1.0,
+    Flag         = "AnswerDelay",
+    Callback     = function(val)
+        answerDelay = val
+    end,
+})
+
+TabMain:CreateDivider()
+TabMain:CreateSection("🏳️ Status Real-Time")
+
+-- Label jawaban terdeteksi (definisi global supaya bisa diupdate)
+detectedLabel = TabMain:CreateLabel("⏳ Menunggu giliran...")
+
+TabMain:CreateButton({
+    Name     = "🔄 Cek Jawaban Sekarang",
+    Callback = function()
+        if currentAnswer then
+            Rayfield:Notify({Title="Jawaban Aktif", Content=currentAnswer, Duration=4, Image=4483362458})
+        else
+            Rayfield:Notify({Title="Belum ada jawaban", Content="Belum terdeteksi dari server.", Duration=3, Image=4483362458})
+        end
+    end,
+})
+
+-- ================== TAB MANUAL ==================
+local TabManual = Window:CreateTab("Manual", "edit")
+
+TabManual:CreateSection("✍️ Jawab Manual")
+TabManual:CreateLabel("Gunakan ini kalau auto tidak detect jawaban.")
+
+TabManual:CreateInput({
+    Name                     = "Jawaban",
+    PlaceholderText          = "Nama negara (English)...",
+    RemoveTextAfterFocusLost = false,
+    Flag                     = "ManualAnswer",
+    Callback                 = function() end,
+})
+
+TabManual:CreateButton({
+    Name     = "📤 Kirim via Remote",
+    Callback = function()
+        local ans = Rayfield.Flags["ManualAnswer"] and tostring(Rayfield.Flags["ManualAnswer"].Value) or ""
+        ans = ans:match("^%s*(.-)%s*$")  -- trim
+        if ans == "" then
+            Rayfield:Notify({Title="Error", Content="Jawaban kosong!", Duration=2, Image=4483362458})
+            return
+        end
+        if SubmitAnswer then
+            pcall(function() SubmitAnswer:FireServer(ans) end)
+            Rayfield:Notify({Title="✅ Dikirim", Content=ans, Duration=3, Image=4483362458})
+        else
+            Rayfield:Notify({Title="Error", Content="Remote SubmitAnswer tidak ketemu.", Duration=3, Image=4483362458})
+        end
+    end,
+})
+
+TabManual:CreateButton({
+    Name     = "⌨️ Ketik via TextBox",
+    Callback = function()
+        local ans = Rayfield.Flags["ManualAnswer"] and tostring(Rayfield.Flags["ManualAnswer"].Value) or ""
+        ans = ans:match("^%s*(.-)%s*$")
+        if ans == "" then
+            Rayfield:Notify({Title="Error", Content="Jawaban kosong!", Duration=2, Image=4483362458})
+            return
+        end
+        local ok = typeAnswer(ans)
+        if ok then
+            Rayfield:Notify({Title="✅ Diketik", Content=ans, Duration=3, Image=4483362458})
+        else
+            Rayfield:Notify({Title="⚠️ TextBox tidak ketemu", Content="Coba Kirim via Remote.", Duration=3, Image=4483362458})
+        end
+    end,
+})
+
+TabManual:CreateDivider()
+TabManual:CreateSection("🎮 Quick Actions")
+
+TabManual:CreateButton({
+    Name     = "Quick Play",
+    Callback = function()
+        if QuickPlay then pcall(function() QuickPlay:FireServer() end)
+            Rayfield:Notify({Title="Quick Play", Content="Mencari match...", Duration=2, Image=4483362458})
+        end
+    end,
+})
+
+TabManual:CreateButton({
+    Name     = "Play Again",
+    Callback = function()
+        if PlayAgain then pcall(function() PlayAgain:FireServer() end)
+            Rayfield:Notify({Title="Play Again", Content="Request dikirim.", Duration=2, Image=4483362458})
+        end
+    end,
+})
+
+TabManual:CreateButton({
+    Name     = "Practice Mode",
+    Callback = function()
+        if Practice then pcall(function() Practice:FireServer() end)
+            Rayfield:Notify({Title="Practice", Content="Masuk practice mode.", Duration=2, Image=4483362458})
+        end
+    end,
+})
+
+-- ================== TAB INFO ==================
+local TabInfo = Window:CreateTab("Info", "info")
+
+TabInfo:CreateSection("Chip Bom Hub v2")
+TabInfo:CreateLabel("Game: Tebak Bendera atau Tamparan!")
+TabInfo:CreateDivider()
+TabInfo:CreateSection("Cara Pakai")
+TabInfo:CreateLabel("1. Aktifkan Auto Answer (Remote) = paling andal.")
+TabInfo:CreateLabel("2. Atau aktifkan Auto Type = ketik di textbox game.")
+TabInfo:CreateLabel("3. Delay 1 detik = cukup wajar, tidak keliatan bot.")
+TabInfo:CreateLabel("4. Kalau auto tidak detect, pakai tab Manual.")
+TabInfo:CreateDivider()
+TabInfo:CreateSection("Tips")
+TabInfo:CreateLabel("Pakai Auto Answer + Auto Type bersamaan = dobel aman.")
+TabInfo:CreateLabel("Set delay 0.5-1.5 detik agar tidak terlalu obvious.")
+
+Rayfield:Notify({
+    Title   = "Chip Bom Hub v2",
+    Content = "Script loaded! Auto Answer siap digunakan.",
+    Duration = 4,
+    Image   = 4483362458,
+})
